@@ -1,0 +1,537 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memory</title>
+<style>
+  :root{
+    --bg:#faf9f7; --panel:#fff; --ink:#1a1a18; --muted:#6b6862; --line:#e4e1db;
+    --accent:#3a6b4f; --mine:#eef2ee; --warn:#8a5a2b; --radius:10px;
+  }
+  @media (prefers-color-scheme: dark){
+    :root:not([data-theme="light"]){
+      --bg:#17171a; --panel:#1f1f23; --ink:#eceae6; --muted:#9a968e; --line:#30303a;
+      --accent:#7fb093; --mine:#24282a; --warn:#d2a26a;
+    }
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0; background:var(--bg); color:var(--ink);
+    font:15px/1.55 ui-sans-serif,-apple-system,"Segoe UI",Roboto,sans-serif;
+    display:flex; flex-direction:column;
+  }
+  header{
+    padding:12px 16px; border-bottom:1px solid var(--line);
+    display:flex; align-items:baseline; gap:12px; flex-wrap:wrap;
+  }
+  header h1{font-size:15px; margin:0; font-weight:600; letter-spacing:.01em}
+  header .stat{color:var(--muted); font-size:12.5px}
+  header .spacer{flex:1}
+  button{
+    font:inherit; font-size:13px; padding:4px 10px; border:1px solid var(--line);
+    background:var(--panel); color:var(--ink); border-radius:7px; cursor:pointer;
+  }
+  button:hover:not(:disabled){border-color:var(--accent); color:var(--accent)}
+  button:disabled{opacity:.45; cursor:default}
+  main{flex:1; display:flex; min-height:0}
+  #thread{flex:1; overflow-y:auto; padding:18px 16px 8px; min-width:0}
+  .wrap{max-width:720px; margin:0 auto}
+  .msg{margin-bottom:20px}
+  .who{font-size:11.5px; text-transform:uppercase; letter-spacing:.07em;
+       color:var(--muted); margin-bottom:5px}
+  .body{white-space:pre-wrap; overflow-wrap:anywhere}
+  .msg.user .body{
+    background:var(--mine); padding:10px 13px; border-radius:var(--radius);
+    display:inline-block; max-width:100%;
+  }
+  .steps{font-size:12.5px; color:var(--muted); margin:4px 0 8px;
+         font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+  .sources{margin-top:10px; border-top:1px solid var(--line); padding-top:8px}
+  .src{font-size:12.5px; color:var(--muted); display:flex; gap:7px; padding:2px 0}
+  .src b{color:var(--accent); font-weight:600; flex:none}
+  .pending .body{color:var(--muted); font-style:italic}
+  .rate{margin-top:8px; font-size:12px; color:var(--muted);
+        display:flex; gap:8px; align-items:center}
+  .rate button{font-size:11.5px; padding:2px 8px; color:var(--muted)}
+  .rate.done{color:var(--accent)}
+  aside{
+    width:290px; flex:none; border-left:1px solid var(--line); background:var(--panel);
+    overflow-y:auto; padding:14px;
+  }
+  aside h2{font-size:11.5px; text-transform:uppercase; letter-spacing:.07em;
+           color:var(--muted); margin:0 0 4px; font-weight:600}
+  aside .hint{font-size:12px; color:var(--muted); margin:0 0 12px}
+  .card{border:1px solid var(--line); border-radius:var(--radius); padding:10px;
+        margin-bottom:9px}
+  .card .top{display:flex; gap:8px; align-items:baseline; margin-bottom:3px}
+  .card .score{font-weight:600; color:var(--accent); font-variant-numeric:tabular-nums}
+  .card .when{font-size:11.5px; color:var(--muted); margin-left:auto}
+  .card .from{font-size:12.5px; color:var(--muted); overflow-wrap:anywhere}
+  .card .subj{font-size:13.5px; margin:3px 0; overflow-wrap:anywhere}
+  .card .why{font-size:12px; color:var(--muted); margin:4px 0 7px}
+  .card .acts{display:flex; gap:6px}
+  .empty{font-size:13px; color:var(--muted); padding:8px 0}
+  form{
+    border-top:1px solid var(--line); padding:12px 16px; background:var(--panel);
+  }
+  form .inner{max-width:720px; margin:0 auto; display:flex; gap:9px; align-items:flex-end}
+  textarea{
+    flex:1; font:inherit; resize:none; padding:9px 11px; min-height:42px; max-height:170px;
+    border:1px solid var(--line); border-radius:var(--radius);
+    background:var(--bg); color:var(--ink);
+  }
+  textarea:focus{outline:2px solid var(--accent); outline-offset:-1px}
+  .prop{border:1px solid var(--warn); border-left:3px solid var(--warn);
+        border-radius:var(--radius); padding:10px; margin-bottom:10px}
+  .prop .q{font-size:13.5px; margin-bottom:5px}
+  .prop .url{font-size:11.5px; color:var(--muted); overflow-wrap:anywhere;
+             margin-bottom:5px}
+  .prop .why{font-size:12px; color:var(--warn); margin-bottom:5px}
+  .prop .typed{font-size:12px; font-family:ui-monospace,SFMono-Regular,monospace;
+               background:var(--mine); padding:4px 6px; border-radius:6px;
+               margin-bottom:7px; overflow-wrap:anywhere}
+  .prop .acts{display:flex; gap:6px}
+  .job{font-size:12.5px; color:var(--muted); display:flex; gap:7px;
+       align-items:baseline; padding:3px 0; border-bottom:1px solid var(--line)}
+  .job .st{flex:none; font-weight:600; color:var(--accent)}
+  .job .st.waiting{color:var(--warn)}
+  .job .st.failed, .job .st.refused{color:var(--muted)}
+  .job button{font-size:11px; padding:1px 7px; margin-left:auto; flex:none}
+  .decide{border:1px solid var(--warn); border-radius:var(--radius); padding:10px;
+          margin-bottom:9px}
+  .decide .q{font-size:13.5px; margin-bottom:5px}
+  .decide .q b{overflow-wrap:anywhere}
+  .decide .meta{font-size:12px; color:var(--muted); margin-bottom:7px}
+  .grp{border:1px solid var(--line); border-radius:var(--radius); padding:9px;
+       margin-bottom:8px}
+  .grp .gname{font-size:13.5px; font-weight:600; margin-bottom:2px}
+  .grp .gcount{font-size:11.5px; color:var(--muted)}
+  .grp .who{display:flex; flex-wrap:wrap; gap:4px; margin-top:6px}
+  .grp .who button{font-size:11.5px; padding:2px 7px; max-width:100%;
+                   overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .grp .who button.locked{border-color:var(--accent); color:var(--accent)}
+  .dot{display:inline-block; width:7px; height:7px; border-radius:50%;
+       background:var(--accent); margin-right:4px; vertical-align:middle}
+  .dot.off{background:var(--muted)}
+  .passes{margin-top:14px; display:flex; flex-wrap:wrap; gap:5px}
+  .passes button{font-size:12px; padding:3px 8px}
+  .note{font-size:12px; color:var(--warn); margin-top:8px}
+  @media (max-width:860px){
+    main{flex-direction:column}
+    aside{width:auto; border-left:0; border-top:1px solid var(--line); max-height:42vh}
+    #thread{padding:14px 16px 4px}
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Memory</h1>
+  <span class="stat" id="stat">loading…</span>
+  <span class="stat" id="sched"></span>
+  <span class="spacer"></span>
+  <button id="fresh" title="Start a new conversation">new conversation</button>
+</header>
+
+<main>
+  <div id="thread"><div class="wrap" id="turns"></div></div>
+  <aside>
+    <div id="acting"></div>
+    <div id="decisions"></div>
+    <h2>Needs you</h2>
+    <p class="hint" id="qhint"></p>
+    <div id="queue"></div>
+    <h2 style="margin-top:18px">Run a pass</h2>
+    <p class="hint">Only what the loop would run anyway.</p>
+    <div class="passes" id="passes"></div>
+    <div class="note" id="passnote"></div>
+    <h2 style="margin-top:18px">Groups</h2>
+    <p class="hint">Clustered from how you write. Click a name to overrule it.</p>
+    <div id="groups"></div>
+  </aside>
+</main>
+
+<form id="composer">
+  <div class="inner">
+    <textarea id="input" rows="1" placeholder="Ask anything about your archive…"
+              autofocus></textarea>
+    <button id="send" type="submit">Send</button>
+  </div>
+</form>
+
+<script>
+const $ = s => document.querySelector(s);
+const turns = $("#turns"), thread = $("#thread");
+let session = null, busy = false;
+
+const esc = t => (t ?? "").replace(/[&<>"]/g, c =>
+  ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+function render(turnsData){
+  turns.innerHTML = "";
+  for (const t of turnsData) turns.append(bubble(t));
+  thread.scrollTop = thread.scrollHeight;
+}
+
+function bubble(t){
+  const el = document.createElement("div");
+  el.className = "msg " + (t.role === "user" ? "user" : "agent");
+  const steps = (t.steps || []).map(s => s.tool).join(" → ");
+  el.innerHTML =
+    `<div class="who">${t.role === "user" ? "you" : "agent"}${
+       t.at ? " · " + esc(t.at) : ""}</div>` +
+    (steps ? `<div class="steps">${esc(steps)}</div>` : "") +
+    `<div class="body">${esc(t.text)}</div>` +
+    // Only on an answer that searched: whether the search was worth making is the one
+    // thing the agent cannot work out for itself, so it is worth one click.
+    (t.role === "agent" && steps && t.turn
+      ? `<div class="rate" data-turn="${t.turn}">
+           <span>was the archive worth searching here?</span>
+           <button data-needed="1">yes</button>
+           <button data-needed="0">no</button>
+         </div>`
+      : "") +
+    ((t.sources || []).length
+      ? `<div class="sources">` + t.sources.map(s =>
+          `<div class="src"><b>[${s.n}]</b><span>${esc(s.ts)} · ${
+            esc(s.sender || s.source)}${s.subject ? " · " + esc(s.subject) : ""
+          }</span></div>`).join("") + `</div>`
+      : "");
+  return el;
+}
+
+function drawQueue(q){
+  const box = $("#queue");
+  $("#qhint").textContent = q.length
+    ? "It scored these above the line it fitted. Your verdict trains it."
+    : "";
+  if (!q.length){
+    box.innerHTML = `<div class="empty">Nothing is waiting.</div>`;
+    return;
+  }
+  box.innerHTML = q.map(e => `
+    <div class="card" data-id="${e.id}">
+      <div class="top"><span class="score">${e.score.toFixed(2)}</span>
+        <span class="when">${esc(e.ts)}</span></div>
+      <div class="from">${esc(e.sender || e.source)}</div>
+      <div class="subj">${esc(e.subject)}</div>
+      ${e.reason ? `<div class="why">${esc(e.reason)}</div>` : ""}
+      <div class="acts">
+        <button data-v="right">mattered</button>
+        <button data-v="wrong">didn't</button>
+      </div>
+    </div>`).join("");
+}
+
+// A task on a page has stopped and is holding the page open until this is answered,
+// so it goes above everything else in the panel.
+let actLive = false, doing = "";
+
+function drawActing(a){
+  const box = $("#acting");
+  if (!a){ box.innerHTML = ""; actLive = false; return; }
+  const pending = a.pending || [], jobs = a.tasks || [];
+  const live = jobs.filter(t => t.status === "running" || t.status === "waiting");
+  actLive = pending.length > 0 || live.length > 0;
+  // What the turn is waiting on, so the bubble can stop claiming it reads the archive
+  // while a browser is open in front of you.
+  doing = pending.length ? "waiting for you to answer"
+        : live.length ? ("in the browser — " + (live[0].note || live[0].status))
+        : doing;
+  if (!pending.length && !live.length){ box.innerHTML = ""; return; }
+
+  let html = "";
+  if (pending.length){
+    html += `<h2>Asking you first</h2>
+      <p class="hint">It is holding the page open. Nothing happens until you answer.</p>`
+      + pending.map(p => {
+        const d = p.detail || {};
+        const el = d.element || {};
+        return `<div class="prop" data-id="${p.id}">
+          <div class="q">${esc(p.question || "May I do this?")}</div>
+          <div class="url">${esc(d.url || "")}</div>
+          ${d.why ? `<div class="why">${esc(d.why)}</div>` : ""}
+          ${d.text ? `<div class="typed">${esc(
+              el.type === "password" ? "•".repeat(d.text.length) : d.text)}</div>` : ""}
+          <div class="acts">
+            <button data-p="approve">approve</button>
+            <button data-p="reject">no</button>
+          </div></div>`;
+      }).join("");
+  }
+  if (live.length){
+    html += `<h2 style="margin-top:${pending.length ? 14 : 0}px">In the browser</h2>`
+      + live.map(t => `<div class="job" data-task="${t.id}">
+          <span class="st ${t.status}">${esc(t.status)}</span>
+          <span>${esc(t.task)}${t.note ? ` — ${esc(t.note)}` : ""}</span>
+          <button data-cancel="1">stop</button>
+        </div>`).join("");
+  }
+  box.innerHTML = html;
+}
+
+function drawDecisions(list){
+  const box = $("#decisions");
+  if (!list.length){ box.innerHTML = ""; return; }
+  box.innerHTML = `<h2>Only you can answer</h2>
+    <p class="hint">Merging moves every reference across and cannot be undone.</p>` +
+    list.map(d => `
+    <div class="decide" data-id="${d.id}">
+      <div class="q">Is <b>${esc(d.name || d.value)}</b> the same person as
+        <b>${esc(d.candidate)}</b>?</div>
+      <div class="meta">${esc(d.value)} · ${d.messages} vs ${
+        d.candidate_messages} message(s)${d.reason ? " · " + esc(d.reason) : ""}</div>
+      <div class="acts">
+        <button data-a="merge">same person</button>
+        <button data-a="reject">different</button>
+      </div>
+    </div>`).join("");
+}
+
+function drawGroups(list){
+  $("#groups").innerHTML = list.length ? list.map(g => `
+    <div class="grp">
+      <div class="gname">${esc(g.name)}</div>
+      <div class="gcount">${g.members} correspondent(s)</div>
+      <div class="who">${g.people.map(p =>
+        `<button data-person="${p.id}" class="${p.locked ? "locked" : ""}"
+                 title="${p.locked ? "you set this" : "clustered"}: ${
+                   esc(p.audience)}">${esc(p.name)}</button>`).join("")}</div>
+    </div>`).join("")
+    : `<div class="empty">Not clustered yet. Run the audiences pass.</div>`;
+}
+
+function drawScheduler(s){
+  $("#sched").innerHTML = s && s.running
+    ? `<span class="dot"></span>scheduler on`
+    : `<span class="dot off"></span>scheduler off`;
+}
+
+function drawOverview(o){
+  const bits = [`${o.messages.toLocaleString()} messages`];
+  if (o.cutoff !== null) bits.push(`cut-off ${o.cutoff} from ${o.trained_on} labels`);
+  else bits.push("nothing fitted yet");
+  bits.push(`${o.verdicts} verdict${o.verdicts === 1 ? "" : "s"}`);
+  if (o.gate) bits.push(o.gate.cutoff !== null
+    ? `gate fitted on ${o.gate.labels}`
+    : `gate learning (${o.gate.labels}/${o.gate.labels + 1 > 0 ? "24" : "24"})`);
+  if (o.decisions) bits.push(`${o.decisions} awaiting you`);
+  $("#stat").textContent = bits.join(" · ");
+}
+
+function drawPasses(names, state){
+  $("#passes").innerHTML = names.map(n =>
+    `<button data-pass="${n}"${state.running ? " disabled" : ""}>${n}</button>`
+  ).join("");
+  const note = $("#passnote");
+  if (state.running) note.textContent = state.running + " running…";
+  else if (state.last) note.textContent =
+    `${state.last.name}: ${state.last.ok ? "done" : "failed"}` +
+    (state.last.seconds != null ? ` in ${state.last.seconds}s` : "") +
+    (state.last.detail ? ` — ${state.last.detail}` : "");
+  else note.textContent = "";
+}
+
+async function api(path, body){
+  const res = await fetch(path, body ? {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify(body),
+  } : undefined);
+  let data = {};
+  try { data = await res.json(); } catch {}
+  if (!res.ok && data.error) throw new Error(data.error);
+  return data;
+}
+
+async function boot(){
+  const s = await api("/api/state");
+  session = s.session;
+  render(s.turns);
+  drawQueue(s.queue); drawOverview(s.overview);
+  drawPasses(s.names, s.passes);
+  drawDecisions(s.reviews || []); drawGroups(s.groups || []);
+  drawScheduler(s.scheduler); drawActing(s.act);
+}
+
+$("#composer").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const input = $("#input"), text = input.value.trim();
+  if (!text || busy) return;
+  busy = true; $("#send").disabled = true;
+  input.value = ""; input.style.height = "auto";
+
+  turns.append(bubble({role:"user", text}));
+  doing = "thinking";
+  const pending = bubble({role:"agent", text:"thinking…"});
+  pending.classList.add("pending");
+  turns.append(pending);
+  thread.scrollTop = thread.scrollHeight;
+
+  const started = Date.now();
+  const tick = setInterval(() => {
+    pending.querySelector(".body").textContent =
+      `${doing}… ${Math.round((Date.now() - started) / 1000)}s`;
+  }, 1000);
+
+  try {
+    const r = await api("/api/chat", {session, message:text});
+    session = r.session;
+    pending.replaceWith(bubble({role:"agent", text:r.text, steps:r.steps,
+                                sources:r.sources, turn:r.turn}));
+    drawQueue(r.queue); drawOverview(r.overview);
+  } catch (e) {
+    pending.classList.remove("pending");
+    pending.querySelector(".body").textContent = "That did not go through: " + e.message;
+  } finally {
+    clearInterval(tick);
+    busy = false; $("#send").disabled = false;
+    thread.scrollTop = thread.scrollHeight;
+    input.focus();
+  }
+});
+
+$("#input").addEventListener("keydown", ev => {
+  if (ev.key === "Enter" && !ev.shiftKey){ ev.preventDefault(); $("#composer").requestSubmit(); }
+});
+$("#input").addEventListener("input", ev => {
+  ev.target.style.height = "auto";
+  ev.target.style.height = Math.min(ev.target.scrollHeight, 170) + "px";
+});
+
+turns.addEventListener("click", async ev => {
+  const btn = ev.target.closest(".rate button[data-needed]");
+  if (!btn) return;
+  const bar = btn.closest(".rate");
+  bar.querySelectorAll("button").forEach(b => b.disabled = true);
+  try {
+    await api("/api/needed", {turn:Number(bar.dataset.turn),
+                              needed: btn.dataset.needed === "1"});
+    bar.classList.add("done");
+    bar.firstElementChild.textContent = btn.dataset.needed === "1"
+      ? "noted — worth searching" : "noted — it was not";
+  } catch (e) { bar.firstElementChild.textContent = e.message; }
+});
+
+$("#queue").addEventListener("click", async ev => {
+  const btn = ev.target.closest("button[data-v]");
+  if (!btn) return;
+  const card = btn.closest(".card");
+  card.querySelectorAll("button").forEach(b => b.disabled = true);
+  try {
+    const r = await api("/api/verdict",
+                        {id:Number(card.dataset.id), status:btn.dataset.v});
+    drawQueue(r.queue); drawOverview(r.overview);
+  } catch (e) {
+    card.querySelector(".why, .subj").textContent = e.message;
+  }
+});
+
+$("#acting").addEventListener("click", async ev => {
+  const yes = ev.target.closest("button[data-p]");
+  if (yes){
+    const card = yes.closest(".prop");
+    card.querySelectorAll("button").forEach(b => b.disabled = true);
+    try {
+      const r = await api("/api/proposal",
+                          {id:Number(card.dataset.id), action:yes.dataset.p});
+      drawActing(r.act);
+    } catch (e){ card.querySelector(".why, .q").textContent = e.message; }
+    return;
+  }
+  const stop = ev.target.closest("button[data-cancel]");
+  if (stop){
+    const row = stop.closest(".job");
+    stop.disabled = true;
+    try {
+      const r = await api("/api/act-cancel", {id:Number(row.dataset.task)});
+      drawActing(r.act);
+    } catch (e){ stop.textContent = "?"; }
+  }
+});
+
+$("#decisions").addEventListener("click", async ev => {
+  const btn = ev.target.closest("button[data-a]");
+  if (!btn) return;
+  const card = btn.closest(".decide");
+  if (btn.dataset.a === "merge" &&
+      !confirm("Merge these two into one person? This cannot be undone.")) return;
+  card.querySelectorAll("button").forEach(b => b.disabled = true);
+  try {
+    const r = await api("/api/review",
+                        {id:Number(card.dataset.id), action:btn.dataset.a});
+    drawDecisions(r.reviews); drawGroups(r.groups); drawOverview(r.overview);
+  } catch (e) { card.querySelector(".meta").textContent = e.message; }
+});
+
+$("#groups").addEventListener("click", async ev => {
+  const btn = ev.target.closest("button[data-person]");
+  if (!btn) return;
+  const current = (btn.title.split(": ")[1] || "").trim();
+  const label = prompt(
+    `What is ${btn.textContent} to you?\n\n` +
+    `Any word. Empty releases it back to the clustering.`, current);
+  if (label === null) return;
+  try {
+    const r = await api("/api/relabel", {id:Number(btn.dataset.person), label});
+    drawGroups(r.groups);
+  } catch (e) { alert(e.message); }
+});
+
+$("#passes").addEventListener("click", async ev => {
+  const btn = ev.target.closest("button[data-pass]");
+  if (!btn) return;
+  try {
+    const r = await api("/api/pass", {name:btn.dataset.pass});
+    drawPasses([...document.querySelectorAll("#passes button")].map(b => b.dataset.pass),
+               r.passes);
+    poll();
+  } catch (e) { $("#passnote").textContent = e.message; }
+});
+
+let polling = null;
+function poll(){
+  clearInterval(polling);
+  polling = setInterval(async () => {
+    const s = await api("/api/state");
+    drawQueue(s.queue); drawOverview(s.overview); drawPasses(s.names, s.passes);
+    drawDecisions(s.reviews || []); drawGroups(s.groups || []);
+    drawScheduler(s.scheduler); drawActing(s.act);
+    if (!s.passes.running) clearInterval(polling);
+  }, 2500);
+}
+
+$("#fresh").addEventListener("click", async () => {
+  const r = await api("/api/session", {});
+  session = r.session; render([]);
+  $("#input").focus();
+});
+
+boot();
+// The scheduler works while the page is open, so the panels refresh on their own.
+setInterval(async () => {
+  if (busy || polling) return;
+  try {
+    const s = await api("/api/state");
+    drawQueue(s.queue); drawOverview(s.overview);
+    drawDecisions(s.reviews || []); drawGroups(s.groups || []);
+    drawScheduler(s.scheduler); drawPasses(s.names, s.passes);
+    drawActing(s.act);
+  } catch {}
+}, 20000);
+
+// A task that has stopped to ask something is holding a browser open while it waits,
+// so twenty seconds is too slow to notice. Look every three while one is live — and
+// while a turn is in flight, because `browse` blocks the turn until the task is done:
+// the question it stops to ask has to reach the panel DURING that wait, or there is
+// nobody to answer it and both sides wait for each other.
+setInterval(async () => {
+  if (!actLive && !busy) return;
+  try {
+    const s = await api("/api/queue");
+    drawActing(s.act); drawQueue(s.queue); drawOverview(s.overview);
+  } catch {}
+}, 3000);
+</script>
+</body>
+</html>

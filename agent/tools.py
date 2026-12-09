@@ -1,0 +1,421 @@
+"""The tools the reasoning loop may call.
+
+All but one of these read memory and change nothing. The exception is `browse`, which
+hands a task to layer 16 and acts on the open web; it is marked so below, and what it
+may do without asking is decided in `act.py`, not here.
+
+A tool returns plain text — what the model sees as the observation. Anything that
+quotes an event calls `cite(event_id)` first and labels the quote with the number it
+gets back, so the final answer can point at real rows in the event log.
+"""
+import textwrap
+from datetime import datetime, timedelta, timezone
+
+from . import db, retrieve
+
+MAX_CHARS = 4000            # one observation's budget, so a tool cannot flood the ctx
+
+
+def _date(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value)[:19]).replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _person(conn, name):
+    return retrieve.one_entity(conn, name) if name else None
+
+
+def _clip(text):
+    return text if len(text) <= MAX_CHARS else text[:MAX_CHARS] + "\n... (truncated)"
+
+
+def search_archive(cfg, conn, args, cite):
+    """Hybrid search over every indexed message."""
+    query = (args.get("query") or "").strip()
+    if not query:
+        return "search_archive needs a query."
+    entity_id, who = None, None
+    if args.get("person"):
+        match = _person(conn, args["person"])
+        if not match:
+            return "No person matches %r. Try find_person first." % args["person"]
+        entity_id, who = match[0], match[1]
+    hits = retrieve.retrieve(cfg, conn, query, entity_id,
+                             _date(args.get("since")), _date(args.get("until")),
+                             top_k=int(cfg["agent_tool_top_k"]),
+                             out=args.get("_out"))
+    if not hits:
+        return "No indexed message matches %r%s." % (query,
+                                                     " for " + who if who else "")
+    lines = ["%d excerpt(s) for %r%s:" % (len(hits), query, " from " + who if who else "")]
+    for _cid, event_id, text, ts, sender, subject, source, _thread in hits:
+        n = cite(event_id)
+        head = "[%d] %s | %s | from %s%s" % (
+            n, ts.strftime("%Y-%m-%d"), source, sender or "unknown",
+            " | subject: " + subject if subject else "")
+        body = textwrap.shorten(" ".join(text.split()), 700, placeholder=" ...")
+        lines.append(head + "\n" + body)
+    return _clip("\n\n".join(lines))
+
+
+def read_thread(cfg, conn, args, cite):
+    """Every message in the thread an excerpt came from, oldest first."""
+    try:
+        event_id = int(args.get("event_id"))
+    except (TypeError, ValueError):
+        return "read_thread needs the numeric event_id of a message you already saw."
+    row = db.one(conn, "SELECT source, thread_id, subject FROM events WHERE id = %s",
+                 (event_id,))
+    if not row:
+        return "No event %s in the log." % event_id
+    source, thread_id, subject = row
+    if not thread_id:
+        rows = db.all_rows(conn, "SELECT id, ts, sender, from_me, text FROM events "
+                                 "WHERE id = %s", (event_id,))
+    else:
+        rows = db.all_rows(
+            conn, "SELECT id, ts, sender, from_me, text FROM events "
+                  "WHERE source = %s AND thread_id = %s ORDER BY ts LIMIT 40",
+            (source, thread_id))
+    out = ["thread %r (%s), %d message(s):" % (subject or thread_id, source, len(rows))]
+    for eid, ts, sender, from_me, text in rows:
+        n = cite(eid)
+        who = "me" if from_me else (sender or "unknown")
+        out.append("[%d] %s | %s\n%s" % (n, ts.strftime("%Y-%m-%d %H:%M"), who,
+                                         textwrap.shorten(" ".join(text.split()), 900,
+                                                          placeholder=" ...")))
+    return _clip("\n\n".join(out))
+
+
+def find_person(cfg, conn, args, _cite):
+    """Who the archive knows by this name, with their handles and volume."""
+    name = (args.get("name") or "").strip()
+    if not name:
+        return "find_person needs a name."
+    rows = retrieve.find_entity(conn, name)
+    if not rows:
+        return "Nobody in the archive matches %r." % name
+    out = []
+    for eid, display, score in rows[:5]:
+        ids = db.all_rows(conn, "SELECT kind, value FROM identifiers "
+                                "WHERE entity_id = %s LIMIT 6", (eid,))
+        stats = db.one(conn, "SELECT count(*), min(ev.ts), max(ev.ts) "
+                             "FROM event_entities ee JOIN events ev ON ev.id = ee.event_id "
+                             "WHERE ee.entity_id = %s", (eid,))
+        span = ""
+        if stats and stats[0]:
+            span = "%d message(s), %s .. %s" % (stats[0], stats[1].date(),
+                                                stats[2].date())
+        out.append("entity %d: %s (match %.2f)\n  handles: %s\n  %s"
+                   % (eid, display, score or 0,
+                      ", ".join("%s:%s" % kv for kv in ids) or "none", span))
+    return _clip("\n".join(out))
+
+
+def recent_messages(cfg, conn, args, cite):
+    """A plain timeline, for questions about what happened when."""
+    limit = min(int(args.get("limit") or 15), 40)
+    params, where = [], ["kind = ANY(%s)"]
+    params.append(["human", "transactional"])
+    match = _person(conn, args.get("person")) if args.get("person") else None
+    if args.get("person") and not match:
+        return "No person matches %r." % args["person"]
+    if match:
+        where.append("EXISTS (SELECT 1 FROM event_entities ee "
+                     "WHERE ee.event_id = events.id AND ee.entity_id = %s)")
+        params.append(match[0])
+    for key, op in (("since", ">="), ("until", "<=")):
+        when = _date(args.get(key))
+        if when:
+            where.append("ts %s %%s" % op)
+            params.append(when)
+    if args.get("days"):
+        try:
+            where.append("ts >= %s")
+            params.append(datetime.now(timezone.utc)
+                          - timedelta(days=int(args["days"])))
+        except ValueError:
+            pass
+    rows = db.all_rows(
+        conn, "SELECT id, ts, source, sender, from_me, subject, text FROM events "
+              "WHERE " + " AND ".join(where) + " ORDER BY ts DESC LIMIT %s",
+        tuple(params) + (limit,))
+    if not rows:
+        return "No messages match those filters."
+    out = ["%d most recent message(s)%s:"
+           % (len(rows), " with " + match[1] if match else "")]
+    for eid, ts, source, sender, from_me, subject, text in rows:
+        n = cite(eid)
+        who = "me" if from_me else (sender or "unknown")
+        out.append("[%d] %s | %s | %s%s\n%s"
+                   % (n, ts.strftime("%Y-%m-%d %H:%M"), source, who,
+                      " | " + subject if subject else "",
+                      textwrap.shorten(" ".join(text.split()), 300,
+                                       placeholder=" ...")))
+    return _clip("\n".join(out))
+
+
+def open_commitments(cfg, conn, args, cite):
+    """Layer 4: what is outstanding, in either direction."""
+    sql = ("SELECT c.id, c.direction, c.description, c.due_at, p.display_name, "
+           "       c.source_event_id "
+           "FROM commitments c LEFT JOIN entities p "
+           "  ON p.id = c.counterparty_entity_id "
+           "WHERE c.status = 'open' ")
+    params = []
+    if args.get("person"):
+        match = _person(conn, args["person"])
+        if not match:
+            return "No person matches %r." % args["person"]
+        sql += "AND c.counterparty_entity_id = %s "
+        params.append(match[0])
+    rows = db.all_rows(conn, sql + "ORDER BY c.due_at NULLS LAST LIMIT 40",
+                       tuple(params))
+    if not rows:
+        return "No open commitments recorded."
+    out = ["%d open commitment(s):" % len(rows)]
+    for _cid, direction, desc, due, who, src in rows:
+        n = cite(src) if src else None
+        out.append("- %s | %s%s | %s%s"
+                   % ("I owe" if direction == "i_owe" else "owed to me",
+                      who or "unknown",
+                      " | due " + due.strftime("%Y-%m-%d") if due else "",
+                      desc, " [%d]" % n if n else ""))
+    return _clip("\n".join(out))
+
+
+def known_facts(cfg, conn, args, cite):
+    """Layer 3: the current value of what the archive has learned about someone."""
+    who = (args.get("person") or "").strip()
+    if who.lower() in ("", "me", "myself", "i"):
+        row = db.one(conn, "SELECT id, display_name FROM entities WHERE is_me LIMIT 1")
+        if not row:
+            return "No entity is marked as me yet; run identity."
+        entity_id, name = row
+    else:
+        match = _person(conn, who)
+        if not match:
+            return "No person matches %r." % who
+        entity_id, name = match
+    rows = db.all_rows(
+        conn, "SELECT predicate, value, valid_from, confidence, source_event_id "
+              "FROM facts WHERE subject_entity_id = %s AND status = 'active' "
+              "  AND valid_to IS NULL ORDER BY predicate, confidence DESC LIMIT 60",
+        (entity_id,))
+    if not rows:
+        return "Nothing recorded about %s yet." % name
+    out = ["facts about %s:" % name]
+    for predicate, value, since, conf, src in rows:
+        n = cite(src) if src else None
+        out.append("- %s: %s%s (confidence %.2f)%s"
+                   % (predicate, value,
+                      " since " + since.strftime("%Y-%m-%d") if since else "",
+                      conf or 0, " [%d]" % n if n else ""))
+    return _clip("\n".join(out))
+
+
+def awaiting_reply(cfg, conn, args, _cite):
+    """Layer 7: threads where the last word was not mine."""
+    limit = min(int(args.get("limit") or 10), 30)
+    rows = db.all_rows(
+        conn, "SELECT source, subject, last_sender, last_ts, messages "
+              "FROM v_threads_awaiting_reply ORDER BY last_ts DESC LIMIT %s", (limit,))
+    if not rows:
+        return "No thread is waiting on me."
+    out = ["%d thread(s) waiting on a reply:" % len(rows)]
+    for source, subject, sender, last_ts, count in rows:
+        out.append("- %s | %s | last from %s on %s | %d message(s)"
+                   % (source, subject or "(no subject)", sender or "unknown",
+                      last_ts.strftime("%Y-%m-%d"), count))
+    return _clip("\n".join(out))
+
+
+# ---- what the later layers worked out. These read fitted output, never raw mail, so
+# they carry no excerpt numbers: there is nothing to cite but the fit itself.
+
+def needs_me(cfg, conn, args, _cite):
+    """The escalation queue: what the fit decided is worth surfacing, and why."""
+    from . import attention
+    limit = min(int(args.get("limit") or 10), 40)
+    rows = db.all_rows(
+        conn,
+        "SELECT e.id, ev.ts, ev.source, ev.sender, ev.subject, e.score, e.cutoff, "
+        "       e.reason FROM escalations e JOIN events ev ON ev.id = e.event_id "
+        "WHERE e.status = 'open' ORDER BY e.score DESC, ev.ts DESC LIMIT %s", (limit,))
+    if not rows:
+        if attention.learned_cutoff(conn) is None:
+            return ("Nothing has been fitted yet, so nothing can be escalated. "
+                    "The attention pass has not run.")
+        return "The queue is empty: nothing recent cleared the fitted cut-off."
+    out = []
+    for eid, ts, source, sender, subject, score, cutoff, reason in rows:
+        out.append("#%d  score %.3f (cut-off %.3f)  %s  %s  %s%s"
+                   % (eid, score or 0, cutoff or 0, ts.strftime("%Y-%m-%d %H:%M"),
+                      sender or source, subject or "(no subject)",
+                      "\n     why: " + reason if reason else ""))
+    return "\n".join(out)
+
+
+def my_preferences(cfg, conn, args, _cite):
+    """What the archive says this person likes, with the fitted weight behind each."""
+    from . import attention
+    cutoff = attention.learned_cutoff(conn)
+    kind = (args.get("kind") or "").strip().lower() or None
+    limit = min(int(args.get("limit") or 25), 60)
+    rows = db.all_rows(
+        conn,
+        "SELECT facet, topic, detail, weight, messages FROM preference_items "
+        "WHERE (%s IS NULL OR facet = %s) AND (%s IS NULL OR weight >= %s) "
+        "ORDER BY weight DESC NULLS LAST, messages DESC LIMIT %s",
+        (kind, kind, cutoff, cutoff, limit))
+    if not rows:
+        return "Nothing has been worked out about preferences yet."
+    out = []
+    for facet, topic, detail, weight, messages in rows:
+        out.append("%-18s %s%s  (weight %.2f, %d message(s))"
+                   % (facet, topic, (" — " + detail) if detail else "",
+                      weight or 0, messages))
+    return ("These are fitted from behaviour, not stated by anyone:\n"
+            + "\n".join(out))
+
+
+def audience_groups(cfg, conn, args, _cite):
+    """The clustered groups of correspondents, and who is in them."""
+    rows = db.all_rows(
+        conn, "SELECT id, name, key, members FROM audience_clusters "
+              "ORDER BY members DESC")
+    if not rows:
+        return "Correspondents have not been clustered yet."
+    want = (args.get("name") or "").strip().lower() or None
+    out = []
+    for cluster_id, name, key, members in rows:
+        label = name or key
+        if want and want not in label:
+            continue
+        who = db.all_rows(
+            conn, "SELECT e.display_name FROM entity_style st "
+                  "JOIN entities e ON e.id = st.entity_id "
+                  "WHERE st.cluster_id = %s ORDER BY st.my_messages DESC LIMIT 8",
+            (cluster_id,))
+        out.append("%s — %d correspondent(s): %s"
+                   % (label, members, ", ".join(n or "?" for (n,) in who)))
+    return "\n".join(out) or "No group matches that."
+
+
+def my_persona(cfg, conn, args, _cite):
+    """A persona module: how this person writes, or what they like, as written up."""
+    which = (args.get("audience") or "core").strip().lower()
+    row = db.one(conn, "SELECT audience, content FROM persona_modules "
+                       "WHERE audience = %s", (which,))
+    if not row:
+        have = [a for (a,) in db.all_rows(
+            conn, "SELECT audience FROM persona_modules ORDER BY 1")]
+        if not have:
+            return "No persona has been written yet."
+        return "There is no %r module. There is: %s" % (which, ", ".join(have))
+    return _clip(row[1])
+
+
+def browse(cfg, conn, args, _cite):
+    """Layer 16: hand a task to a browser. The only tool here that acts.
+
+    It waits for the answer. The first version returned as soon as the task was
+    running, on the reasoning that a page takes minutes and a request should not be
+    held open for one — but a receipt is not evidence. The loop could not answer from
+    "task #1 started", so it called browse again, and again, to the step limit: one
+    question opened four browser tabs and was then answered out of the mail archive,
+    which had nothing to do with it.
+
+    So it blocks, up to act_wait_s, and returns what the task actually found. Only a
+    task too slow for that budget goes back to announcing itself.
+    """
+    from . import act
+    task_id, message = act.start(cfg, conn, args.get("task") or args.get("query"),
+                                 session_id=act.SESSION.get())
+    if task_id is None:
+        return message
+    return act.join(cfg, conn, task_id)
+
+
+# name -> (function, one-line description, argument help)
+TOOLS = {
+    "search_archive": (
+        search_archive,
+        "Search every indexed email and message by meaning and keyword. The main tool "
+        "for anything in their own past. It holds only their mail and chats, so it "
+        "cannot tell you a price, a timetable or what a website says today.",
+        '{"query": "text to search for", "person": "optional name", '
+        '"since": "YYYY-MM-DD optional", "until": "YYYY-MM-DD optional"}'),
+    "read_thread": (
+        read_thread,
+        "Read the whole thread an excerpt came from, when you need the full exchange.",
+        '{"event_id": 1234}'),
+    "find_person": (
+        find_person,
+        "Look up a person: their email handles, message volume and date span.",
+        '{"name": "rahul"}'),
+    "recent_messages": (
+        recent_messages,
+        "Plain reverse-chronological timeline, optionally with one person or a window.",
+        '{"person": "optional name", "days": 30, "limit": 15}'),
+    "open_commitments": (
+        open_commitments,
+        "List outstanding commitments (what I owe, what is owed to me).",
+        '{"person": "optional name"}'),
+    "known_facts": (
+        known_facts,
+        "The facts already learned about a person, or about me.",
+        '{"person": "rahul, or me"}'),
+    "awaiting_reply": (
+        awaiting_reply,
+        "Threads whose last message was not mine.",
+        '{"limit": 10}'),
+    "needs_me": (
+        needs_me,
+        "What the agent decided is worth my attention, with its score and reason. "
+        "Use this for anything like what should I look at, what needs me, what is "
+        "waiting.",
+        '{"limit": 10}'),
+    "my_preferences": (
+        my_preferences,
+        "What my own behaviour says I like, use or go to, each with a fitted weight.",
+        '{"kind": "optional derived kind", "limit": 25}'),
+    "audience_groups": (
+        audience_groups,
+        "The groups my correspondents were clustered into by how I write to them.",
+        '{"name": "optional group name"}'),
+    "my_persona": (
+        my_persona,
+        "How I write, as written up. Pass an audience name, or core, or preferences.",
+        '{"audience": "core"}'),
+    "browse": (
+        browse,
+        "Use a real browser on the open web. This is the tool for the world as it is "
+        "now, which their mail cannot tell you: flights, trains, prices, availability, "
+        "timetables, opening hours, stock, booking something, filling a form in, or "
+        "anything a website would answer today. Say the task in a sentence and it "
+        "works the site out itself. It acts, so it asks before it commits anything.",
+        '{"task": "what to do, in a sentence, with a url if you know one"}'),
+}
+
+
+def run_tool(cfg, conn, name, args, cite):
+    entry = TOOLS.get(name)
+    if not entry:
+        return "No tool called %r. Available: %s" % (name, ", ".join(sorted(TOOLS)))
+    if not isinstance(args, dict):
+        args = {"query": str(args)}
+    try:
+        return entry[0](cfg, conn, args, cite)
+    except Exception as e:                                  # noqa: BLE001
+        # A tool error is an observation, not a crash: the model can try another way.
+        return "%s failed: %s" % (name, e)
+
+
+def catalogue():
+    return "\n".join("- %s %s\n    %s" % (name, TOOLS[name][2], TOOLS[name][1])
+                     for name in sorted(TOOLS))
