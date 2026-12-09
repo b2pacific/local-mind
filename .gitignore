@@ -1,0 +1,17 @@
+# credentials: these authorize read access to your mailbox
+credentials.json
+work/gmail_token.json
+
+# your archive and everything derived from it stays local
+work/
+exports/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# your identity (name, addresses) lives here; config.example.json is the template
+config.json
+
+# local tool state
+.claude/
