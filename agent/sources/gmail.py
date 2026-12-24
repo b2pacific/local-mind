@@ -158,11 +158,16 @@ def history_since(svc, start_history_id):
         while True:
             resp = svc.users().history().list(
                 userId="me", startHistoryId=start_history_id,
-                historyTypes=["messageAdded"], pageToken=token).execute()
+                historyTypes=["messageAdded", "labelAdded"],
+                pageToken=token).execute()
             for h in resp.get("history", []):
                 latest = max(latest, int(h.get("id", 0)))
                 for added in h.get("messagesAdded", []):
                     ids.add(added["message"]["id"])
+                # A draft that is sent may keep its id, and drafts are not archived.
+                for moved in h.get("labelsAdded", []):
+                    if "SENT" in (moved.get("labelIds") or []):
+                        ids.add(moved["message"]["id"])
             token = resp.get("nextPageToken")
             if not token:
                 return sorted(ids), max(int(resp.get("historyId", latest)), latest)
@@ -172,6 +177,20 @@ def history_since(svc, start_history_id):
         raise
 
 
+def matching(svc, ids, q, since=None):
+    """The ids that the configured search would have returned.
+
+    The history feed takes no query, so without this a narrowed archive narrows only
+    its first sync. `since` is epoch seconds and only bounds the listing.
+    """
+    if not q or not ids:
+        return ids
+    if since:
+        q = "(%s) after:%d" % (q, int(since) - 2 * 86400)
+    wanted = set(list_ids(svc, q, include_spam_trash=True))
+    return [i for i in ids if i in wanted]
+
+
 def current_history_id(svc):
     return int(svc.users().getProfile(userId="me").execute()["historyId"])
 
@@ -179,13 +198,20 @@ def current_history_id(svc):
 def fetch(svc, ids, batch_size=50):
     """Yield raw Gmail Message resources for ids, in batches."""
     from googleapiclient.errors import HttpError
+
+    def missed(exc):
+        # Deleted since it was listed, as every autosaved draft is. That is an answer,
+        # not a failure: asking again will never find it.
+        return not (isinstance(exc, HttpError) and int(exc.resp.status) in (404, 410))
+
     for start in range(0, len(ids), batch_size):
         window = ids[start:start + batch_size]
         got, failed = [], []
 
         def collect(_rid, response, exc, got=got, failed=failed):
             if exc is not None:
-                failed.append(exc)
+                if missed(exc):
+                    failed.append(exc)
             else:
                 got.append(response)
 
@@ -196,13 +222,14 @@ def fetch(svc, ids, batch_size=50):
             batch.execute()
         except HttpError:
             # Fall back to one-at-a-time so a single bad message can't stall the batch.
-            got = []
+            got, failed = [], []
             for mid in window:
                 try:
                     got.append(svc.users().messages().get(
                         userId="me", id=mid, format="raw").execute())
                 except HttpError as e:
-                    failed.append(e)
+                    if missed(e):
+                        failed.append(e)
         yield got, failed
 
 

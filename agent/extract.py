@@ -116,7 +116,7 @@ def other_party(conn, event_id, me_id):
 
 
 def _date(value):
-    value = (value or "").strip()
+    value = str(value or "").strip()
     if len(value) != 10:
         return None
     try:
@@ -126,33 +126,66 @@ def _date(value):
         return None
 
 
+def settle(conn, subject_id, predicate=None):
+    """Make each fact last until the next one about the same thing begins.
+
+    Read off the dates rather than the order things were learned in: mail is read
+    newest first, and merging two people interleaves two histories.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE facts f SET valid_to = t.ends FROM ("
+            "  SELECT id, lead(valid_from) OVER ("
+            "      PARTITION BY predicate ORDER BY valid_from, id) AS ends "
+            "  FROM facts WHERE subject_entity_id = %s AND status = 'active' "
+            "    AND valid_from IS NOT NULL "
+            "    AND (%s::text IS NULL OR predicate = %s)) t "
+            "WHERE t.id = f.id AND f.valid_to IS DISTINCT FROM t.ends",
+            (subject_id, predicate, predicate))
+
+
+def _confidence(value):
+    try:
+        return float(value or 0.5)
+    except (TypeError, ValueError):
+        return 0.5                          # "high" is not a reason to stop the pass
+
+
 def save_fact(conn, subject_id, predicate, value, confidence, ts, event_id):
-    predicate = predicate.strip().lower().replace(" ", "_")[:60]
-    value = (value or "").strip()[:400]
+    predicate = str(predicate or "").strip().lower().replace(" ", "_")[:60]
+    value = str(value or "").strip()[:400]
     if not predicate or not value or not subject_id:
         return False
-    current = db.one(
-        conn, "SELECT id, value FROM facts WHERE subject_entity_id = %s "
-              "AND predicate = %s AND valid_to IS NULL AND status = 'active' "
-              "ORDER BY valid_from DESC NULLS LAST LIMIT 1",
-        (subject_id, predicate))
-    if current and current[1] == value:
-        return False                       # already known, and still true
-    with conn.cursor() as cur:
-        if current:
-            # Superseded, not wrong: keep the old row and close its window.
-            cur.execute("UPDATE facts SET valid_to = %s WHERE id = %s",
-                        (ts, current[0]))
-        cur.execute(
-            "INSERT INTO facts (subject_entity_id, predicate, value, valid_from, "
-            "                   confidence, source_event_id) "
-            "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
-            (subject_id, predicate, value, ts, float(confidence or 0.5), event_id))
+    around = "SELECT id, value FROM facts WHERE subject_entity_id = %s " \
+             "AND predicate = %s AND status = 'active' AND valid_from "
+    before = db.one(conn, around + "<= %s ORDER BY valid_from DESC, id DESC LIMIT 1",
+                    (subject_id, predicate, ts))
+    if before and before[1] == value:
+        return False                       # already known, and still true then
+    if db.one(conn, "SELECT id FROM facts WHERE source_event_id = %s "
+                    "AND subject_entity_id = %s AND predicate = %s AND value = %s",
+              (event_id, subject_id, predicate, value)):
+        return False                       # this message already said so
+    after = db.one(conn, around + "> %s ORDER BY valid_from, id LIMIT 1",
+                   (subject_id, predicate, ts))
+    # Superseded, not wrong: the old row stays and its window closes.
+    with conn.transaction(), conn.cursor() as cur:
+        if after and after[1] == value:
+            # The same thing, said earlier than we knew.
+            cur.execute("UPDATE facts SET valid_from = %s WHERE id = %s",
+                        (ts, after[0]))
+        else:
+            cur.execute(
+                "INSERT INTO facts (subject_entity_id, predicate, value, valid_from, "
+                "                   confidence, source_event_id) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                (subject_id, predicate, value, ts, _confidence(confidence), event_id))
+        settle(conn, subject_id, predicate)
     return True
 
 
 def save_commitment(conn, me_id, other_id, direction, description, due, ts, event_id):
-    description = (description or "").strip()[:500]
+    description = str(description or "").strip()[:500]
     if not description:
         return False
     with conn.cursor() as cur:
@@ -197,7 +230,7 @@ def run(cfg, conn, limit=None):
         for item in (data.get("facts") or [])[:12]:
             if not isinstance(item, dict):
                 continue
-            conf = float(item.get("confidence") or 0.5)
+            conf = _confidence(item.get("confidence"))
             if conf < min_conf:
                 continue
             subject_id = me_id if item.get("about") == "me" else other_id

@@ -27,6 +27,7 @@ from .config import die, load, save
 
 def cmd_db_init(cfg, conn, _a):
     db.init_schema(cfg, conn)
+    ingest.fix_chat_times(conn)
     print("schema applied to %s" % cfg["db_url"])
 
 

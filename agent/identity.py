@@ -1,7 +1,7 @@
 """Layer 2: resolve handles to entities. Ambiguity goes to review, never to a guess."""
 import re
 
-from . import db
+from . import db, extract
 from .config import progress
 
 BATCH = 500
@@ -100,6 +100,33 @@ def merge_entities(conn, keep, drop):
                 "  SELECT 1 FROM {t} x WHERE x.{k} = {t}.{k} AND x.entity_id = %s)"
                 .format(t=table, k=key), (keep, drop, keep))
             cur.execute("DELETE FROM {t} WHERE entity_id = %s".format(t=table), (drop,))
+        # A fact both of them hold from the same message stays behind and goes with drop.
+        cur.execute(
+            "UPDATE facts f SET subject_entity_id = %s WHERE subject_entity_id = %s "
+            "AND NOT EXISTS (SELECT 1 FROM facts x WHERE x.subject_entity_id = %s "
+            "  AND x.source_event_id = f.source_event_id "
+            "  AND x.predicate = f.predicate AND x.value IS NOT DISTINCT FROM f.value)",
+            (keep, drop, keep))
+        for table, column in (("facts", "value_entity_id"),
+                              ("commitments", "owner_entity_id"),
+                              ("commitments", "counterparty_entity_id"),
+                              ("identity_review", "entity_id")):
+            cur.execute("UPDATE {t} SET {c} = %s WHERE {c} = %s"
+                        .format(t=table, c=column), (keep, drop))
+        # Other open questions about drop are now questions about keep.
+        cur.execute(
+            "UPDATE identity_review r SET candidate_entity_id = %s "
+            "WHERE candidate_entity_id = %s AND NOT EXISTS ("
+            "  SELECT 1 FROM identity_review x WHERE x.kind = r.kind "
+            "    AND x.value = r.value AND x.candidate_entity_id = %s)",
+            (keep, drop, keep))
+        cur.execute("DELETE FROM identity_review WHERE entity_id = candidate_entity_id")
+        # A label set by hand outlives the entity it was set on.
+        cur.execute(
+            "UPDATE entities k SET audience = d.audience, audience_locked = TRUE "
+            "FROM entities d WHERE k.id = %s AND d.id = %s AND d.audience_locked "
+            "  AND NOT k.audience_locked", (keep, drop))
+        extract.settle(conn, keep)
         cur.execute("DELETE FROM entities WHERE id = %s", (drop,))
 
 

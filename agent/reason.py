@@ -130,7 +130,7 @@ STEP_SCHEMA = {
                 "name": {"type": "string"},
                 "since": {"type": "string"},
                 "until": {"type": "string"},
-                "event_id": {"type": "integer"},
+                "excerpt": {"type": "integer"},
                 "days": {"type": "integer"},
                 "limit": {"type": "integer"},
                 "audience": {"type": "string"},
@@ -156,6 +156,14 @@ class Citations:
             self.by_event[event_id] = len(self.order) + 1
             self.order.append(event_id)
         return self.by_event[event_id]
+
+    def event(self, n):
+        """The event behind excerpt [n], or None."""
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            return None
+        return self.order[n - 1] if 1 <= n <= len(self.order) else None
 
     def sources(self, conn):
         if not self.order:
@@ -331,6 +339,11 @@ def _solve(cfg, conn, question, entity_id=None, since=None, until=None,
             # to a website. Once any of it has been read here, a person sees them first.
             read = archive_seen or any(done != "browse" for done, _a, _o in steps)
             call = dict(args, _confirm=read)
+        elif tool == "read_thread":
+            # The model only ever sees excerpt numbers, so whatever it calls the
+            # argument, that is what the number is.
+            call = dict(args, event_id=cites.event(
+                args.get("excerpt", args.get("event_id"))))
         steps.append((tool, args,
                       tools.run_tool(cfg, conn, tool, call, cites.cite)))
 

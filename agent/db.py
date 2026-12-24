@@ -1,5 +1,6 @@
 """Postgres access. Thin wrapper over psycopg so call sites stay readable."""
 import ipaddress
+import os
 from pathlib import Path
 
 from .config import die
@@ -44,6 +45,37 @@ def assert_local(db_url):
                 "  Your mail and chats are only ever stored locally." % host)
 
 
+def local_timezone():
+    """This machine's zone by name, or "" when it does not say."""
+    named = (os.environ.get("TZ") or "").lstrip(":")
+    if "/" in named and not named.startswith("/"):
+        return named
+    path = os.path.realpath("/etc/localtime")
+    if "zoneinfo/" in path:
+        return path.split("zoneinfo/", 1)[1]
+    try:
+        return Path("/etc/timezone").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _use_timezone(conn, configured):
+    """Read and write times as this person lives them.
+
+    Postgres in a container keeps UTC. Left alone, that put every hour on the page and
+    in the sensors in UTC, ended days at the wrong midnight, and took a chat export's
+    local times for UTC ones.
+    """
+    name = configured or local_timezone()
+    if not name:
+        return
+    try:
+        conn.execute("SELECT set_config('TimeZone', %s, false)", (name,))
+    except Exception as e:                                  # noqa: BLE001
+        if configured:
+            die("timezone %r is not one Postgres knows: %s" % (name, e))
+
+
 def connect(cfg):
     try:
         import psycopg
@@ -51,10 +83,12 @@ def connect(cfg):
         die("psycopg is not installed. Run: pip install -r requirements.txt")
     assert_local(cfg["db_url"])
     try:
-        return psycopg.connect(cfg["db_url"], autocommit=True)
+        conn = psycopg.connect(cfg["db_url"], autocommit=True)
     except Exception as e:                                  # noqa: BLE001
         die("cannot reach Postgres at %s\n  %s\n  Is it up?  docker compose up -d"
             % (cfg["db_url"], e))
+    _use_timezone(conn, cfg.get("timezone"))
+    return conn
 
 
 def init_schema(cfg, conn):

@@ -104,6 +104,16 @@ CREATE INDEX IF NOT EXISTS facts_current_idx ON facts (subject_entity_id) WHERE 
 CREATE UNIQUE INDEX IF NOT EXISTS facts_source_key ON facts
     (source_event_id, subject_entity_id, predicate, md5(coalesce(value, '')));
 
+-- Facts used to be closed in the order they were read, which was newest first, so an old
+-- value could end a newer one. Wherever that happened, redo the windows from the dates.
+UPDATE facts f SET valid_to = t.ends FROM (
+    SELECT id, lead(valid_from) OVER (
+        PARTITION BY subject_entity_id, predicate ORDER BY valid_from, id) AS ends
+    FROM facts a WHERE status = 'active' AND valid_from IS NOT NULL AND EXISTS (
+        SELECT 1 FROM facts b WHERE b.subject_entity_id = a.subject_entity_id
+          AND b.predicate = a.predicate AND b.valid_to < b.valid_from)) t
+WHERE t.id = f.id AND f.valid_to IS DISTINCT FROM t.ends;
+
 -- ------------------------------------------------------ 4. commitments / tasks
 -- Exact by design, which is why it is SQL and not a vector index.
 CREATE TABLE IF NOT EXISTS commitments (

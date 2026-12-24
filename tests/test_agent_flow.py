@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agent import brief, daemon, db, episodes, extract, identity   # noqa: E402
-from agent import index, ingest, reason, tools                     # noqa: E402
+from agent import index, ingest, llm, reason, tools                # noqa: E402
 from agent.config import load                                     # noqa: E402
 from agent.sources import gmail                                   # noqa: E402
 
@@ -68,6 +68,7 @@ def main():
     cfg["backend"] = "mock"
     cfg["my_emails"] = [ME]
     cfg["my_name"] = "Me"
+    cfg["timezone"] = "Asia/Kolkata"            # where the mail below was written
     cfg["index_sources"] = ["gmail"]
     cfg["gmail_token"] = "/nonexistent/token.json"     # so the sync pass fails cleanly
     cfg["work_dir"] = tempfile.mkdtemp(prefix="agent-test-")   # keep work/ untouched
@@ -123,6 +124,44 @@ def main():
               extract.save_fact(conn, me_id, "lives_in", "Lisbon", 0.9, t2, ev),
               False)
 
+        # Mail is read newest first, so the older value usually arrives second.
+        def history(predicate):
+            return db.all_rows(
+                conn, "SELECT value, valid_from, valid_to FROM facts WHERE predicate = %s "
+                      "ORDER BY valid_from, id", (predicate,))
+
+        t0 = datetime(2024, 1, 1, tzinfo=timezone.utc)
+        for value, when in (("Beta", t2), ("Acme", t0), ("Gap", t1)):
+            extract.save_fact(conn, me_id, "works_at", value, 0.9, when, ev)
+        in_order = [("Acme", t0, t1), ("Gap", t1, t2), ("Beta", t2, None)]
+        check("an older message does not replace a newer fact",
+              history("works_at"), in_order)
+        extract.save_fact(conn, me_id, "role", "CTO", 0.9, t2, ev)
+        earlier = db.scalar(conn, "SELECT max(id) FROM events")
+        extract.save_fact(conn, me_id, "role", "CTO", 0.9, t0, earlier)
+        check("the same fact said earlier starts earlier", history("role"),
+              [("CTO", t0, None)])
+        # What the old order left behind, and db-init over the top of it.
+        with conn.cursor() as cur:
+            cur.execute("UPDATE facts SET valid_to = %s WHERE value = 'Beta'", (t0,))
+            cur.execute("UPDATE facts SET valid_to = NULL WHERE value = 'Acme'")
+        db.init_schema(cfg, conn)
+        check("db-init repairs facts closed in the wrong order",
+              history("works_at"), in_order)
+
+        real = llm.json_object
+        llm.json_object = lambda *_a, **_k: {
+            "facts": [{"about": "me", "predicate": "phone", "value": 12345,
+                       "confidence": "high"}], "commitments": []}
+        try:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE events SET extract_done = FALSE")
+            extract.run(cfg, conn)
+        finally:
+            llm.json_object = real
+        check("a confidence that is not a number does not stop the pass",
+              [v for v, _f, _t in history("phone")], ["12345"])
+
         # ---------------------------------------------------------------- layer 6
         episodes.run(cfg, conn)
         # t-lease has two messages; t-invest has one, so it is not yet a conversation.
@@ -136,6 +175,15 @@ def main():
             conn, "SELECT count(*) FROM episode_events"), lambda n: n >= 3)
         check("settled threads are not re-summarized", episodes.threads(cfg, conn), 0)
         check("settled days are not re-summarized", episodes.days(cfg, conn), 0)
+        # Rollups written before times were local begin at another midnight.
+        with conn.cursor() as cur:
+            cur.execute("UPDATE episodes SET period_start = period_start "
+                        "+ interval '5 hours 30 minutes', "
+                        "period_end = period_end - interval '1 day' WHERE kind = 'day'")
+        episodes.days(cfg, conn)
+        check("a day keeps one rollup when its midnight moves", db.scalar(
+            conn, "SELECT count(*) FROM episodes WHERE kind = 'day'"), 2)
+        check("and then settles", episodes.days(cfg, conn), 0)
 
         # ---------------------------------------------------------------- the tools
         seen = {}
@@ -163,6 +211,36 @@ def main():
         check("a tool with junk args does not crash",
               isinstance(tools.run_tool(cfg, conn, "read_thread", {"event_id": "x"},
                                         cite), str), True)
+
+        # The model sees [2], never an event id, so [2] has to be what it can ask for.
+        real_run, opened, plan = tools.run_tool, [], [
+            {"tool": "search_archive", "args": {"query": "office lease investor"}},
+            {"tool": "read_thread", "args": {"excerpt": 2}},
+            {"tool": "read_thread", "args": {"event_id": 2}},
+            {"tool": "read_thread", "args": {"excerpt": 99}}]
+
+        def spy(cfg_, conn_, name, args, cite_):
+            out = real_run(cfg_, conn_, name, args, cite_)
+            if name == "read_thread":
+                opened.append((args.get("event_id"), out))
+            return out
+
+        llm.json_object = lambda *_a, **_k: plan.pop(0)
+        tools.run_tool = spy
+        try:
+            told = reason.converse(cfg, conn, "q", max_steps=4)
+        finally:
+            llm.json_object, tools.run_tool = real, real_run
+        second = next(s["event_id"] for s in told["sources"] if s["n"] == 2)
+        check("read_thread opens the excerpt it was given",
+              [e for e, _o in opened], [second, second, None])
+        check("and says what it needs when there is no such excerpt",
+              "number of an excerpt" in opened[2][1], True)
+
+        check("until a date includes that date",
+              "[" in tools.recent_messages(cfg, conn, {"since": "2025-03-11",
+                                                       "until": "2025-03-11"}, cite),
+              True)
 
         # ------------------------------------------------------- the reasoning loop
         text = reason.answer(cfg, conn, "what do I owe on the office lease?")

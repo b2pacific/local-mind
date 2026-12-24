@@ -70,7 +70,8 @@ def _existing(conn, kind, thread_id, start):
         return db.one(conn, "SELECT id FROM episodes WHERE kind = %s AND thread_id = %s",
                       (kind, thread_id))
     return db.one(conn, "SELECT id FROM episodes WHERE kind = %s AND thread_id IS NULL "
-                        "AND period_start = %s", (kind, start))
+                        "AND period_start::date = %s::date ORDER BY id LIMIT 1",
+                  (kind, start))
 
 
 def _upsert(conn, kind, thread_id, start, end, summary, event_ids):

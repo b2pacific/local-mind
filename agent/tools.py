@@ -16,13 +16,19 @@ from . import db, retrieve
 MAX_CHARS = 4000            # one observation's budget, so a tool cannot flood the ctx
 
 
-def _date(value):
+def _date(value, end=False):
+    """A date as asked for, left without a zone so Postgres reads it as local time.
+
+    `end` makes a bare date mean the whole of that day, which is what "until" means.
+    """
     if not value:
         return None
+    text = str(value)[:19]
     try:
-        return datetime.fromisoformat(str(value)[:19]).replace(tzinfo=timezone.utc)
+        when = datetime.fromisoformat(text)
     except ValueError:
         return None
+    return when + timedelta(days=1, microseconds=-1) if end and len(text) == 10 else when
 
 
 def _person(conn, name):
@@ -45,7 +51,8 @@ def search_archive(cfg, conn, args, cite):
             return "No person matches %r. Try find_person first." % args["person"]
         entity_id, who = match[0], match[1]
     hits = retrieve.retrieve(cfg, conn, query, entity_id,
-                             _date(args.get("since")), _date(args.get("until")),
+                             _date(args.get("since")),
+                             _date(args.get("until"), end=True),
                              top_k=int(cfg["agent_tool_top_k"]),
                              out=args.get("_out"))
     if not hits:
@@ -67,7 +74,8 @@ def read_thread(cfg, conn, args, cite):
     try:
         event_id = int(args.get("event_id"))
     except (TypeError, ValueError):
-        return "read_thread needs the numeric event_id of a message you already saw."
+        return ("read_thread needs the number of an excerpt you were already shown, "
+                "such as 3 for [3].")
     row = db.one(conn, "SELECT source, thread_id, subject FROM events WHERE id = %s",
                  (event_id,))
     if not row:
@@ -129,7 +137,7 @@ def recent_messages(cfg, conn, args, cite):
                      "WHERE ee.event_id = events.id AND ee.entity_id = %s)")
         params.append(match[0])
     for key, op in (("since", ">="), ("until", "<=")):
-        when = _date(args.get(key))
+        when = _date(args.get(key), end=key == "until")
         if when:
             where.append("ts %s %%s" % op)
             params.append(when)
@@ -354,8 +362,9 @@ TOOLS = {
         '"since": "YYYY-MM-DD optional", "until": "YYYY-MM-DD optional"}'),
     "read_thread": (
         read_thread,
-        "Read the whole thread an excerpt came from, when you need the full exchange.",
-        '{"event_id": 1234}'),
+        "Read the whole thread an excerpt came from, when you need the full exchange. "
+        "excerpt is the number in brackets, 3 for [3].",
+        '{"excerpt": 3}'),
     "find_person": (
         find_person,
         "Look up a person: their email handles, message volume and date span.",

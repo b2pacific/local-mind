@@ -62,7 +62,12 @@ class _Batch:
 
     def execute(self):
         for req in self.reqs:
-            self.callback(None, req.execute(), None)
+            if req.tag in self.svc.failing:
+                from googleapiclient.errors import HttpError
+                self.callback(None, None,
+                              HttpError(_Resp(self.svc.failing[req.tag]), b"no"))
+            else:
+                self.callback(None, req.execute(), None)
 
 
 class _Messages:
@@ -85,6 +90,10 @@ class _History:
 
     def list(self, userId, startHistoryId=None, historyTypes=None, pageToken=None):
         def run():
+            if historyTypes == ["messageDeleted"]:
+                return {"history": [
+                    {"id": str(at), "messagesDeleted": [{"message": {"id": mid}}]}
+                    for at, mid in self.svc.deleted if at > int(startHistoryId)]}
             if self.svc.added is None:
                 from googleapiclient.errors import HttpError
                 raise HttpError(_Resp(404), b"startHistoryId is too old")
@@ -104,6 +113,7 @@ class FakeGmail:
         self.history_id = history_id
         self.added = []                                # ids for the history branch
         self.queries, self.fetched = [], []
+        self.failing, self.deleted = {}, []            # id -> status; (history id, id)
 
     def users(self):
         return self
@@ -197,6 +207,104 @@ def main():
         check("re-list is idempotent on (source, external_id)", db.scalar(
             conn, "SELECT count(DISTINCT external_id) FROM events "
                   "WHERE source = 'gmail'"), 6)
+
+        # --- what must not stop the checkpoint, and what must -----------------
+        def arrives(mid, body=None, labels=None):
+            m = msg(mid, "Subject " + mid)
+            if body is not None:
+                m["raw"] = base64.urlsafe_b64encode(body).decode("ascii")
+            m["labelIds"] = labels or ["INBOX"]
+            fake.msgs[mid] = m
+            fake.added = [mid]
+            fake.history_id += 100
+            return ingest.gmail_sync(cfg, conn)
+
+        ingest.gmail_sync(cfg, conn)
+        fake.failing = {"gone": 404, "busy": 429}
+        arrives("gone")
+        check("a message deleted before it was fetched is let go",
+              checkpoint(conn), fake.history_id)
+        arrives("busy")
+        check("one the server was too busy for is not",
+              checkpoint(conn), fake.history_id - 100)
+        fake.failing = {}
+        check("and is there next time", ingest.gmail_sync(cfg, conn), 1)
+
+        check("a NUL byte in a message does not stop the sync",
+              arrives("nul", b"From: a@x.com\nSubject: h\x00i\n\nab\x00cd"), 1)
+        check("and is only removed", db.scalar(
+            conn, "SELECT text FROM events WHERE external_id = 'nul'"),
+            lambda t: "abcd" in t)
+        real_parse = gmail.parse_message
+
+        def breaks(m, me):
+            if m["id"] == "odd":
+                raise ValueError("odd")
+            row = real_parse(m, me)
+            if m["id"] == "early":
+                row["thread_id"] = "ok"
+                row["ts"] = "not a time"
+            return row
+
+        gmail.parse_message = breaks
+        try:
+            arrives("odd")
+            check("a message that cannot be read is let go",
+                  checkpoint(conn), fake.history_id)
+            fake.added = ["early", "late"]
+            fake.msgs["early"], fake.msgs["late"] = msg("early", "e"), msg("late", "l")
+            check("one Postgres refuses does not cost its neighbours",
+                  ingest.gmail_sync(cfg, conn), 1)
+        finally:
+            gmail.parse_message = real_parse
+
+        # --- what does not belong in the archive ------------------------------
+        check("a draft is not archived", arrives("draft", labels=["DRAFT"]), 0)
+        fake.msgs["draft"]["labelIds"] = ["SENT"]
+        real_run = _History.list
+
+        def relabelled(self, userId, startHistoryId=None, historyTypes=None,
+                       pageToken=None):
+            return _Req(lambda: {"historyId": str(fake.history_id), "history": [
+                {"id": "1", "labelsAdded": [
+                    {"message": {"id": "draft"}, "labelIds": ["SENT"]},
+                    {"message": {"id": "m1"}, "labelIds": ["STARRED"]}]}]})
+
+        _History.list = relabelled
+        try:
+            check("until it is sent", ingest.gmail_sync(cfg, conn), 1)
+        finally:
+            _History.list = real_run
+
+        cfg["gmail_query"] = "from:boss"
+        fake.order = ["wanted"]
+        fake.msgs["wanted"], fake.msgs["other"] = msg("wanted", "w"), msg("other", "o")
+        fake.added = ["wanted", "other"]
+        check("gmail_query holds after the first sync", ingest.gmail_sync(cfg, conn), 1)
+        check("and it kept the right one", db.scalar(
+            conn, "SELECT count(*) FROM events WHERE external_id = 'other'"), 0)
+        cfg["gmail_query"] = ""
+
+        # --- signals ----------------------------------------------------------
+        def signals():
+            return {(s, e) for s, e in db.all_rows(
+                conn, "SELECT signal, external_id FROM event_signals s "
+                      "JOIN events ev ON ev.id = s.event_id")}
+
+        real_states, fake.added = gmail.observe_states, []
+        try:
+            gmail.observe_states = lambda *_a, **_k: {"trashed": {"m1"}, "opened": set()}
+            ingest.gmail_signals(cfg, conn)
+            check("trashing is seen", signals(), {("trashed", "m1")})
+            gmail.observe_states = lambda *_a, **_k: {"trashed": set(), "opened": set()}
+            fake.deleted = [(fake.history_id + 50, "m2")]
+            fake.history_id += 100
+            ingest.gmail_sync(cfg, conn)       # moves the sync checkpoint past it
+            ingest.gmail_signals(cfg, conn)
+            check("an empty trash retracts it, and a deletion since is still seen",
+                  signals(), {("deleted", "m2")})
+        finally:
+            gmail.observe_states = real_states
     finally:
         conn.close()
         admin = db.connect({**cfg, "db_url": base + "/postgres"})
