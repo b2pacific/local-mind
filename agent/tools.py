@@ -335,7 +335,9 @@ def browse(cfg, conn, args, _cite):
     """
     from . import act
     task_id, message = act.start(cfg, conn, args.get("task") or args.get("query"),
-                                 session_id=act.SESSION.get())
+                                 session_id=act.SESSION.get(),
+                                 # Set by the loop. Asking is the answer when unsaid.
+                                 confirm=args.get("_confirm", True))
     if task_id is None:
         return message
     return act.join(cfg, conn, task_id)

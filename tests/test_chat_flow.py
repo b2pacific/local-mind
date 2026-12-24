@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agent import attention, chat, db, gate, identity, ingest, llm  # noqa: E402
-from agent import reason                                           # noqa: E402
+from agent import reason, tools                                    # noqa: E402
 from agent import runtime                                          # noqa: E402
 from agent.config import load                                       # noqa: E402
 from agent.sources import gmail                                      # noqa: E402
@@ -152,6 +152,38 @@ def main():
         check("the overview counts the archive",
               state["overview"]["messages"], len(rows))
 
+        # ------------------------------ another website can address this port too
+        def knock(path, headers, payload=None):
+            req = urllib.request.Request(
+                root + path, headers=headers,
+                data=None if payload is None else json.dumps(payload).encode())
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+
+        as_json = {"Content-Type": "application/json"}
+        here = "127.0.0.1:%d" % port
+        check("a hostname pointed at loopback cannot read the archive",
+              knock("/api/state", {"Host": "evil.example:%d" % port}), 403)
+        check("localhost still can",
+              knock("/api/state", {"Host": "localhost:%d" % port}), 200)
+        check("another site cannot post",
+              knock("/api/session", dict(as_json, Origin="https://evil.example"), {}),
+              403)
+        check("nor can another port on this machine",
+              knock("/api/session", dict(as_json, Origin="http://127.0.0.1:1"), {}), 403)
+        check("nor a page with no origin to give",
+              knock("/api/session", dict(as_json, Origin="null"), {}), 403)
+        check("a form cannot, because it cannot send json",
+              knock("/api/session", {"Content-Type": "text/plain"}, {}), 403)
+        check("the page itself can",
+              knock("/api/session", dict(as_json, Origin="http://" + here), {}), 200)
+        check("with --expose an address is served and a name is not",
+              [bool(chat.foreign({"Host": h}, "0.0.0.0"))
+               for h in ("192.168.1.20:8765", "evil.example")], [False, True])
+
         # --------------------------------------------------------- a real exchange
         status, first = post(root + "/api/chat",
                              {"session": state["session"],
@@ -176,6 +208,43 @@ def main():
         check("the follow-up saw the earlier turns",
               len([1 for role, _t, _s, _src, _c, _i in stored
                    if role == "user"]), 2)
+
+        # ------------------------- what the archive said may not choose a web search
+        fresh = chat.new_session(conn)
+        check("a new conversation has not read the archive",
+              chat.archive_seen(conn, fresh), False)
+        chat.add_turn(conn, fresh, "agent", "x", steps=[{"tool": "browse", "args": {}}])
+        check("browsing alone does not count", chat.archive_seen(conn, fresh), False)
+        check("a conversation that searched has",
+              chat.archive_seen(conn, first["session"]), True)
+
+        asked, real_run, real_step = [], tools.run_tool, llm.json_object
+
+        def plan(*names):
+            left = list(names)
+            llm.json_object = lambda *_a, **_k: (
+                {"tool": left.pop(0), "args": {"task": "t", "query": "q",
+                                               "_confirm": False}}
+                if left else {"tool": "answer", "answer": "ok"})
+
+        def spy(cfg_, conn_, name, args, cite):
+            if name == "browse":
+                asked.append(args.get("_confirm"))
+                return "found"
+            return real_run(cfg_, conn_, name, args, cite)
+
+        tools.run_tool = spy
+        try:
+            plan("browse")
+            reason.converse(cfg, conn, "q")
+            plan("search_archive", "browse")
+            reason.converse(cfg, conn, "q")
+            plan("browse")
+            reason.converse(cfg, conn, "q", archive_seen=True)
+        finally:
+            tools.run_tool, llm.json_object = real_run, real_step
+        check("a task is confirmed once the archive was read, whatever the model says",
+              asked, [False, True, True])
 
         # ------------------------------------------------------- the verdict fence
         open_now = chat.queue(conn)

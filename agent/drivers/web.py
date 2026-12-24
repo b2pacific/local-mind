@@ -31,18 +31,67 @@ asks for.
 import re
 from urllib.parse import urlparse
 
+from . import fence
+
 # The browser is the one part of this agent that reaches hosts nobody vetted, so the
 # places it may NOT go are listed here rather than inferred. Loopback is the sharp one:
 # the chat page serves this entire archive on 127.0.0.1 with no authentication, so a
 # page that could open it could read the mailbox and post it anywhere. file:// is the
-# same hole pointed at the disk.
+# same hole pointed at the disk. This list gives a task a clear refusal; what holds for
+# links, redirects and scripts as well is the proxy in fence.py.
 BLOCKED_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]",
                  "169.254.169.254"}          # the last one is the cloud metadata ip
 ALLOWED_SCHEMES = {"http", "https"}
 
+# One element, as the approval in act.py needs to see it. Read when the page is listed
+# and again just before acting, because a page can change what a control does in between.
+DESCRIBE_JS = r"""
+  const CONTROL = 'a[href], button, input, select, textarea, summary, ' +
+                  '[role=button], [role=link]';
+  const nameOf = (el) => {
+    let name = (el.getAttribute('aria-label') || '').trim();
+    if (!name && el.getAttribute('aria-labelledby')) {
+      const by = document.getElementById(el.getAttribute('aria-labelledby'));
+      if (by) name = (by.innerText || '').trim();
+    }
+    if (!name) name = (el.innerText || '').trim();
+    if (!name) name = (el.getAttribute('alt') || '').trim();
+    if (!name) name = (el.getAttribute('placeholder') || '').trim();
+    if (!name) name = (el.getAttribute('title') || '').trim();
+    if (!name && el.tagName === 'INPUT' && el.type === 'submit') {
+      name = (el.value || '').trim();
+    }
+    if (!name) name = (el.getAttribute('name') || '').trim();
+    return name.replace(/\s+/g, ' ').slice(0, 120);
+  };
+  const isSubmit = (el) => !!(el && el.form && (
+      (el.tagName === 'BUTTON' && el.type === 'submit') ||
+      (el.tagName === 'INPUT' && (el.type === 'submit' || el.type === 'image'))));
+  const describe = (el) => {
+    const owner = el.closest(CONTROL), label = el.closest('label');
+    return {
+      tag: el.tagName.toLowerCase(),
+      role: el.getAttribute('role') || '',
+      type: (el.getAttribute('type') || '').toLowerCase(),
+      name: nameOf(el),
+      value: el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'
+             ? String(el.value || '').slice(0, 80) : '',
+      checked: !!el.checked,
+      in_form: !!el.closest('form'),
+      href: el.tagName === 'A' ? (el.getAttribute('href') || '').slice(0, 200) : '',
+      // A click lands on whatever is around or inside the element, so what it would
+      // submit is asked of all of them and not of the element's own tag.
+      within: owner && owner !== el ? nameOf(owner) : '',
+      submits: isSubmit(el.closest('button, input')) || isSubmit(label && label.control)
+               || Array.from(el.querySelectorAll('button, input')).some(isSubmit),
+    };
+  };
+"""
+
 # What counts as something you can act on. Anything not in here is text to read.
 INTERACTIVE_JS = r"""
 (limit) => {
+""" + DESCRIBE_JS + r"""
   const SEM = 'a[href], button, input, select, textarea, summary, ' +
               '[role=button], [role=link], [role=checkbox], [role=radio], ' +
               '[role=tab], [role=menuitem], [role=combobox], [role=switch], ' +
@@ -58,6 +107,9 @@ INTERACTIVE_JS = r"""
   for (const el of document.querySelectorAll(
          'div, span, li, td, th, label, i, p, img, svg, [tabindex]')) {
     if (cands.has(el)) continue;
+    // The icon or label inside a button is that button. Offering the inside instead
+    // hid that it was a submit control.
+    if (el.parentElement && el.parentElement.closest(CONTROL)) continue;
     if (window.getComputedStyle(el).cursor === 'pointer') cands.add(el);
   }
 
@@ -107,42 +159,22 @@ INTERACTIVE_JS = r"""
   // Stable, so document order is kept inside each rank.
   inner.sort((a, b) => rank(a) - rank(b));
 
-  const out = [];
-  let idx = 0;
+  const out = [], nodes = [];
   for (const el of inner) {
-    let name = (el.getAttribute('aria-label') || '').trim();
-    if (!name && el.getAttribute('aria-labelledby')) {
-      const by = document.getElementById(el.getAttribute('aria-labelledby'));
-      if (by) name = (by.innerText || '').trim();
-    }
-    if (!name) name = (el.innerText || '').trim();
-    if (!name) name = (el.getAttribute('alt') || '').trim();
-    if (!name) name = (el.getAttribute('placeholder') || '').trim();
-    if (!name) name = (el.getAttribute('title') || '').trim();
-    if (!name && el.tagName === 'INPUT' && el.type === 'submit') {
-      name = (el.value || '').trim();
-    }
-    if (!name) name = (el.getAttribute('name') || '').trim();
-    name = name.replace(/\s+/g, ' ').slice(0, 120);
-
-    idx += 1;
-    el.setAttribute('data-agent-idx', String(idx));
-    out.push({
-      idx: idx,
-      tag: el.tagName.toLowerCase(),
-      role: el.getAttribute('role') || '',
-      type: (el.getAttribute('type') || '').toLowerCase(),
-      name: name,
-      value: el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'
-             ? String(el.value || '').slice(0, 80) : '',
-      checked: !!el.checked,
-      in_form: !!el.closest('form'),
-      in_dialog: !!(open && open.contains(el)),
-      href: el.tagName === 'A' ? (el.getAttribute('href') || '').slice(0, 200) : '',
-    });
+    nodes.push(el);
+    out.push(Object.assign({idx: nodes.length, in_dialog: !!(open && open.contains(el))},
+                           describe(el)));
     if (out.length >= limit) break;
   }
-  return {dialog: !!open, elements: out};
+  return {dialog: !!open, elements: out, nodes: nodes};
+}
+"""
+
+CURRENT_JS = r"""
+(nodes, idx) => {
+""" + DESCRIBE_JS + r"""
+  const el = nodes[idx - 1];
+  return el && el.isConnected ? describe(el) : null;
 }
 """
 
@@ -172,12 +204,14 @@ def check_url(url):
     host = (parts.hostname or "").lower()
     if not host:
         raise Blocked("%r has no host" % url)
+    host = host.rstrip(".")
     if host in BLOCKED_HOSTS or host.endswith(".localhost"):
         raise Blocked("%s is on this machine. The browser is not allowed to open "
                       "local services: the chat page serves the whole archive there."
                       % host)
     # Anything that parses as a private address is this network, not the web.
-    if re.match(r"^(10\.|127\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)", host):
+    address = fence.literal(host)
+    if address is not None and not fence.is_public(address):
         raise Blocked("%s is a private address; the browser may only reach the public "
                       "web." % host)
     return (parts.scheme + "://" + parts.netloc + parts.path
@@ -261,6 +295,8 @@ class Browser:
         self.cfg = cfg
         self._pw = None
         self._ctx = None
+        self._fence = None
+        self._nodes = None      # the listed elements themselves, in the page
         self.page = None
 
     def start(self):
@@ -268,16 +304,22 @@ class Browser:
         from ..config import work_path
         profile = work_path(self.cfg, self.cfg["act_profile_dir"])
         profile.mkdir(parents=True, exist_ok=True)
+        self._fence = fence.Fence()
         self._pw = sync_playwright().start()
         self._ctx = self._pw.chromium.launch_persistent_context(
             str(profile),
             headless=bool(self.cfg["act_headless"]),
             viewport={"width": 1280, "height": 900},
+            proxy={"server": self._fence.url},
             args=["--disable-blink-features=AutomationControlled",
                   # A real site asks for notifications and geolocation before it shows
                   # you anything. A permission bubble is not in the DOM, so the model
                   # cannot see it or dismiss it — it would simply be stuck behind one.
                   "--deny-permission-prompts",
+                  # Chromium skips a proxy for loopback unless told not to, and
+                  # WebRTC skips it for everything.
+                  "--proxy-bypass-list=<-loopback>",
+                  "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
                   "--disable-notifications",
                   "--no-default-browser-check",
                   "--no-first-run"])
@@ -294,19 +336,29 @@ class Browser:
 
     def close(self):
         for shut in (lambda: self._ctx and self._ctx.close(),
-                     lambda: self._pw and self._pw.stop()):
+                     lambda: self._pw and self._pw.stop(),
+                     lambda: self._fence and self._fence.close()):
             try:
                 shut()
             except Exception:                               # noqa: BLE001
                 pass            # a tab that already died must not mask the real result
-        self._pw = self._ctx = self.page = None
+        self._pw = self._ctx = self._fence = self._nodes = self.page = None
 
     # ------------------------------------------------------------------ reading
 
     def snapshot(self):
         limit = int(self.cfg["act_max_elements"])
+        self._nodes = None
+        if urlparse(self.page.url).scheme in ("http", "https", "file"):
+            try:
+                check_url(self.page.url)
+            except Blocked as e:
+                return Snapshot(self.page.url, "", [], False,
+                                "this page may not be read: %s" % e)
         try:
-            found = self.page.evaluate(INTERACTIVE_JS, limit) or {}
+            page = self.page.evaluate_handle(INTERACTIVE_JS, limit)
+            found = page.evaluate("r => ({dialog: r.dialog, elements: r.elements})")
+            self._nodes = page.evaluate_handle("r => r.nodes")
             elements = found.get("elements") or []
             dialog = bool(found.get("dialog"))
             text = self.page.evaluate(TEXT_JS) or ""
@@ -341,8 +393,17 @@ class Browser:
                        timeout=float(self.cfg["act_nav_timeout_s"]) * 1000)
         return "opened %s" % target
 
+    def current(self, idx):
+        """What element [idx] is at this moment, or None if it has gone."""
+        try:
+            return self._nodes.evaluate(CURRENT_JS, int(idx)) if self._nodes else None
+        except Exception:                                   # noqa: BLE001
+            return None                 # the page it was on has been replaced
+
     def _handle(self, idx):
-        el = self.page.query_selector('[data-agent-idx="%d"]' % int(idx))
+        el = None
+        if self.current(idx):
+            el = self._nodes.evaluate_handle("(n, i) => n[i - 1]", int(idx)).as_element()
         if el is None:
             raise ValueError("there is no element [%s] on the page as it is now. "
                              "Read it again and use a number from that list." % idx)
@@ -377,7 +438,17 @@ class Browser:
                     "[%s] will not take typing and will not take a click either - it "
                     "is probably not the field it looks like. Try another element."
                     % idx) from e
-        el.type(str(text), delay=12)        # keystrokes, so a field that listens reacts
+        # Keystrokes, so a field that listens reacts. A newline is never one of them:
+        # typed, it is the Enter key, which submits a form nobody approved. It is
+        # inserted where the focused field can hold one and is a space anywhere else,
+        # because a one-line input submits on an inserted newline too.
+        for i, line in enumerate(re.split(r"\r\n|\r|\n", str(text).replace("\t", " "))):
+            if i:
+                fits = self.page.evaluate(
+                    "() => { const e = document.activeElement;"
+                    " return !!e && (e.tagName === 'TEXTAREA' || e.isContentEditable); }")
+                self.page.keyboard.insert_text("\n" if fits else " ")
+            el.type(line, delay=12)
         if submit:
             el.press("Enter")
             self.settle()

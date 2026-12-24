@@ -189,6 +189,9 @@ ACT_SCHEMA = {
     "required": ["action"],
 }
 
+# Keys that move around or dismiss. The prompt tells the model to press Escape.
+HARMLESS_KEYS = {"Escape", "Tab", "PageDown", "PageUp"}
+
 READ_ONLY = {"goto", "read", "scroll", "back", "done", "give_up"}
 
 
@@ -217,7 +220,8 @@ def _whole(value):
 # --------------------------------------------------------------------- the fence
 
 def _label(element):
-    return (" ".join([element.get("name") or "", element.get("value") or ""])
+    return (" ".join([element.get("name") or "", element.get("value") or "",
+                      element.get("within") or ""])
             .strip().lower())
 
 
@@ -245,9 +249,11 @@ def needs_approval(cfg, action, element, submit=False):
         return False, ""
     if action == "press" and str(submit or "").lower() in ("enter", "return"):
         return True, "Enter submits the form"
+    if action == "press" and submit in HARMLESS_KEYS:
+        return False, ""
     if action == "click":
         el = element or {}
-        if el.get("type") == "submit" or el.get("type") == "image":
+        if el.get("submits") or el.get("type") in ("submit", "image"):
             return True, "this is a submit control"
         label = _label(el)
         for word in COMMIT_WORDS:
@@ -259,14 +265,44 @@ def needs_approval(cfg, action, element, submit=False):
     return True, "unrecognised action, so it is treated as one that commits"
 
 
+# What an approval was given for. A control that differs in any of these is another one.
+IDENTITY = ("tag", "type", "name", "href", "within", "submits")
+
+
+def _recheck(cfg, browser, step, snap, element, approved):
+    """Refuse an action if the page changed under the decision that allowed it.
+
+    The model takes seconds and a person takes minutes, and the page keeps running
+    meanwhile. What was judged was the control as listed; what gets clicked is whatever
+    it has become.
+    """
+    if approved and browser.page.url != snap.url:
+        raise ValueError("the page moved on after that was approved, so it was not "
+                         "done. Read it again.")
+    if step["action"] not in ("click", "type"):
+        return
+    now = browser.current(step["idx"]) if element else None
+    if now is None:
+        raise ValueError("there is no element [%s] on the page as it is now. Read it "
+                         "again and use a number from that list." % step["idx"])
+    if approved:
+        changed = any(now.get(k) != element.get(k) for k in IDENTITY)
+    else:
+        changed = needs_approval(cfg, step["action"], now, submit=step["submit"])[0]
+    if changed:
+        raise ValueError("[%s] changed after it was listed, so it was left alone. Read "
+                         "the page again." % step["idx"])
+
+
 # ------------------------------------------------------------------ the registry
 
 class Task:
     """One running instruction. Lives only while its thread does."""
 
-    def __init__(self, task_id, text):
+    def __init__(self, task_id, text, confirm=False):
         self.id = task_id
         self.text = text
+        self.confirm = confirm          # ask before the task itself goes to the web
         self.cancel = threading.Event()
         # Set while a tool call is blocked on this task, so the task does not ALSO
         # announce itself in the conversation: the tool is about to return the same
@@ -449,9 +485,11 @@ def _wait_for_approval(cfg, conn, task, proposal_id):
     _set_status(conn, task.id, "waiting")
     deadline = time.time() + float(cfg["act_approval_timeout_s"])
     poll = float(cfg["act_poll_s"])
+    ended = "timeout"
     while time.time() < deadline:
         if task.cancel.is_set():
-            return "cancelled"
+            ended = "cancelled"
+            break
         status = db.scalar(conn, "SELECT status FROM agent_actions WHERE id = %s",
                            (int(proposal_id),))
         if status in ("approved", "rejected"):
@@ -461,7 +499,7 @@ def _wait_for_approval(cfg, conn, task, proposal_id):
     with conn.cursor() as cur:
         cur.execute("UPDATE agent_actions SET status = 'rejected' WHERE id = %s",
                     (int(proposal_id),))
-    return "timeout"
+    return ended
 
 
 def _execute(browser, step, snap):
@@ -556,6 +594,21 @@ def _effect(before, after, outcome):
     return "%s, and the page changed without leaving %s" % (outcome, after.url)
 
 
+def _ask_to_browse(cfg, conn, task):
+    """Show a task to a person before any of it reaches a website.
+
+    A task written after reading the archive can carry the archive: a mail that says
+    "look this up" chooses the words, and a search query is enough to send them. The
+    task is shown whole because its text is exactly what would leave.
+    """
+    proposal_id = _propose(conn, task.id, "May I take this to the web?", {
+        "action": "browse", "url": "", "text": task.text,
+        "why": "This was written after reading your archive. Check that it says "
+               "nothing you would not tell a website."})
+    log(cfg, "act task %d waiting on approval to browse" % task.id)
+    return _wait_for_approval(cfg, conn, task, proposal_id)
+
+
 def _run(cfg, task, driver_name="web"):
     """The task, start to finish, on its own connection and its own browser."""
     conn = db.connect(cfg)
@@ -563,6 +616,15 @@ def _run(cfg, task, driver_name="web"):
     browser, steps, status, result = None, [], "failed", ""
     garbled = 0
     try:
+        if task.confirm and (cfg.get("act_approval") or "commits").lower() != "none":
+            verdict = _ask_to_browse(cfg, conn, task)
+            if verdict == "cancelled":
+                status, result = "cancelled", "the task was cancelled."
+                return status, result
+            if verdict != "approved":
+                status = "refused"
+                result = "I did not go to the web because you did not approve it."
+                return status, result
         task.note = "starting the browser"
         browser = web.Browser(cfg).start()
         snap = browser.snapshot()
@@ -671,6 +733,7 @@ def _run(cfg, task, driver_name="web"):
                     break
 
             try:
+                _recheck(cfg, browser, step, snap, element, approved=ask)
                 outcome = _execute(browser, step, snap)
             except web.Blocked as e:
                 outcome = "refused: %s" % e
@@ -745,8 +808,11 @@ def _post_back(cfg, conn, task, status, result):
 
 # ------------------------------------------------------------------- the entry
 
-def start(cfg, conn, text, session_id=None, driver="web"):
-    """Begin a task in the background. Returns (task_id, message)."""
+def start(cfg, conn, text, session_id=None, driver="web", confirm=False):
+    """Begin a task in the background. Returns (task_id, message).
+
+    `confirm` asks a person to read the task before the browser opens.
+    """
     text = (text or "").strip()
     if not text:
         return None, "a task needs saying what to do."
@@ -760,7 +826,7 @@ def start(cfg, conn, text, session_id=None, driver="web"):
                       % (len(live), ", ".join("#%d" % i for i in live),
                          int(cfg["act_max_tasks"])))
     task_id = _new_task(conn, driver, text, session_id)
-    task = Task(task_id, text)
+    task = Task(task_id, text, confirm)
     _register(task)
     task.thread = threading.Thread(target=_run, args=(cfg, task, driver),
                                    name="act-%d" % task_id, daemon=True)

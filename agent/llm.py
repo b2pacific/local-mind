@@ -41,6 +41,11 @@ THINK_RE = re.compile(r"<think>.*?</think>", re.S)
 
 _LOCAL_OK = set()
 
+# urllib takes a proxy from the environment or the system settings, and would hand it
+# every prompt addressed to localhost. assert_local vouches for the address, so the
+# request has to go to that address.
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 def assert_local(base_url):
     """Refuse to hand the archive to a model that is not on this machine.
@@ -81,7 +86,7 @@ def _quiet():
 def _post(url, body, timeout):
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"),
                                  headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _DIRECT.open(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
@@ -140,7 +145,7 @@ def _ollama_stream(cfg, body):
         threading.Thread(target=heartbeat, daemon=True).start()
     parts, final = [], {}
     try:
-        with urllib.request.urlopen(req, timeout=cfg["request_timeout_s"]) as r:
+        with _DIRECT.open(req, timeout=cfg["request_timeout_s"]) as r:
             for line in r:
                 if not line.strip():
                     continue

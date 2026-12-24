@@ -23,8 +23,13 @@ Needs no Postgres, no model and no network. It pins six things:
   6. the loop that drives the browser cannot read the archive, so a hostile page has
      nothing to ask it for, and it cannot commit an action without being approved.
 """
+import http.server
+import json
+import os
 import re
+import subprocess
 import sys
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -71,6 +76,37 @@ def accepts(url):
         return False
 
 
+def seen_by_proxy():
+    """What a proxy named in the environment is handed when a local model is called.
+
+    In a process of its own, because urllib reads its proxies once.
+    """
+    seen = []
+
+    class Proxy(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append(self.requestline)
+            self.send_response(500)
+            self.end_headers()
+
+        def log_message(self, *_a):
+            pass
+
+    proxy = http.server.HTTPServer(("127.0.0.1", 0), Proxy)
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    env = {k: v for k, v in os.environ.items() if k.lower() != "no_proxy"}
+    env["http_proxy"] = "http://127.0.0.1:%d" % proxy.server_address[1]
+    code = ("from agent import llm; from agent.config import DEFAULTS; "
+            "llm.embed(dict(DEFAULTS, base_url='http://localhost:9'), ['private'])")
+    try:
+        subprocess.run([sys.executable, "-c", code], cwd=str(ROOT), env=env,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+    return seen
+
+
 def main():
     # 1. the loopback gate
     for url in ("http://localhost:11434", "http://127.0.0.1:8080", "http://[::1]:11434"):
@@ -93,6 +129,7 @@ def main():
             check("%s refuses a remote base_url" % name, True, True)
 
     check("the default base_url is local", accepts(DEFAULTS["base_url"]), True)
+    check("a proxy in the environment never sees a prompt", seen_by_proxy(), [])
 
     # 2. the database gate
     def db_refuses(url):
@@ -111,6 +148,10 @@ def main():
                 "postgresql://u@host/db?hostaddr=8.8.8.8"):
         check("off-machine db_url refused: %s" % url, db_refuses(url), True)
     check("the default db_url is local", db_refuses(DEFAULTS["db_url"]), False)
+    ports = re.findall(r'^\s*- "([^"]+:5432)"',
+                       (ROOT / "docker-compose.yml").read_text(encoding="utf-8"), re.M)
+    check("docker publishes postgres on loopback only", ports,
+          lambda p: p and all(x.startswith("127.0.0.1:") for x in p))
 
     # 3. no other endpoint is named anywhere in the package
     hosts = {}
@@ -151,10 +192,16 @@ def main():
                 "http://169.254.169.254/latest/meta-data/",
                 "file:///etc/passwd", "ftp://example.com/x",
                 "postgresql://agent@localhost/personal_agent",
-                "http://foo.localhost/"):
+                "http://foo.localhost/", "http://localhost./", "http://2130706433/",
+                "http://0x7f000001/", "http://127.1/", "http://[::ffff:127.0.0.1]/",
+                "http://[::ffff:7f00:1]/", "http://[fd00::1]/", "http://[fe80::1]/",
+                "http://[64:ff9b::7f00:1]/", "http://100.64.0.1/"):
         check("the browser is refused: %s" % url, browser_refuses(url), True)
     check("the browser may still reach the public web",
           browser_refuses("https://example.com/"), False)
+    check("a public address is still public",
+          browser_refuses("http://8.8.8.8/") or browser_refuses("http://[2606:4700::1]/"),
+          False)
     check("loopback is named in the block list", "127.0.0.1" in web.BLOCKED_HOSTS, True)
     check("only http(s) may be opened", sorted(web.ALLOWED_SCHEMES),
           ["http", "https"])
@@ -171,6 +218,9 @@ def main():
     check("no archive action exists in the acting loop",
           [a for a in act.ACTIONS if "archive" in a or "thread" in a], [])
     check("approval is on by default", DEFAULTS["act_approval"],
+          lambda v: v in ("all", "commits"))
+    example = json.loads((ROOT / "config.example.json").read_text(encoding="utf-8"))
+    check("and in the config people start from", example.get("act_approval", "commits"),
           lambda v: v in ("all", "commits"))
     check("a submit control always needs approval",
           act.needs_approval(DEFAULTS, "click",

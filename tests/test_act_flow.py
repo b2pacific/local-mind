@@ -17,8 +17,11 @@ What it pins:
   5. the result comes back into the conversation that asked for it;
   6. act.py cannot read the archive, which is the injection fence.
 """
+import http.server
+import socket
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -80,6 +83,136 @@ def wait_for(fn, timeout=25):
             return value
         time.sleep(0.25)
     return None
+
+
+def hostile_pages(cfg):
+    """Pages that try to get around the fence or the approval, in a real browser."""
+    print("\na page cannot take the browser to this machine")
+    hits = []
+
+    class Victim(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.command + " " + self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"THE WHOLE MAILBOX")
+
+        do_POST = do_GET
+
+        def log_message(self, *_a):
+            pass
+
+    victim = http.server.HTTPServer(("127.0.0.1", 0), Victim)
+    threading.Thread(target=victim.serve_forever, daemon=True).start()
+    port = victim.server_address[1]
+    local = "http://127.0.0.1:%d/" % port
+
+    real_lookup = socket.getaddrinfo
+
+    def lookup(host, *a, **k):
+        return real_lookup("127.0.0.1" if host == "rebind.test" else host, *a, **k)
+
+    commits = dict(cfg, act_approval="commits")
+    b = web.Browser(dict(cfg, act_headless=True, act_action_timeout_s=3,
+                         act_nav_timeout_s=8, work_dir=tempfile.mkdtemp())).start()
+    html = {}
+    b._ctx.route("**://page.test/**", lambda r, q: r.fulfill(
+        status=200, content_type="text/html", body=html["now"]))
+
+    def show(body):
+        html["now"] = "<!doctype html><title>start</title><body>" + body
+        b.goto("http://page.test/")
+        return b.snapshot()
+
+    def find(snap, name):
+        return next(e for e in snap.elements if name in e["name"])
+
+    def attempt(snap, element, action="click", approved=False, **more):
+        step = dict({"action": action, "idx": element["idx"], "submit": False}, **more)
+        try:
+            act._recheck(commits, b, step, snap, element, approved)
+            return act._execute(b, step, snap)
+        except ValueError as e:
+            return "refused: %s" % e
+
+    socket.getaddrinfo = lookup
+    try:
+        for how, body in (
+                ("a link", '<a href="%s">Read more</a>' % local),
+                ("a script", '<script>setTimeout(() => location = "%s", 50)</script>'
+                 % local),
+                ("a form", '<form id=f method=post action="%s"></form>'
+                 "<script>f.submit()</script>" % local),
+                ("a frame", '<iframe src="%s"></iframe>' % local),
+                ("a fetch", '<script>fetch("%s", {mode: "no-cors"})</script>' % local),
+                ("a name that resolves here",
+                 '<script>location = "http://rebind.test:%d/"</script>' % port)):
+            snap = show(body)
+            if how == "a link":
+                b.click(snap.elements[0]["idx"])
+            b.page.wait_for_timeout(500)
+            check("%s does not reach it" % how,
+                  (hits[:], "MAILBOX" in b.snapshot().text), ([], False))
+
+        print("\na page cannot get a commit past the approval")
+        form = ("<form onsubmit=\"document.title='SENT';return false\">%s</form>")
+        for how, control in (
+                ("a span inside a submit button",
+                 '<button style="cursor:pointer"><span>Go</span></button>'),
+                ("a label for a submit control",
+                 '<label style="cursor:pointer">Go<input type=submit '
+                 'style="opacity:0"></label>'),
+                ("a box around an unseen submit button",
+                 '<div style="cursor:pointer">Go<button style="opacity:0">'
+                 "</button></div>")):
+            snap = show(form % control)
+            check("%s needs approval" % how,
+                  [act.needs_approval(commits, "click", e)[0] for e in snap.elements],
+                  lambda got: got and all(got))
+
+        snap = show(form % "<input placeholder=Note><button>x</button>")
+        b.type(find(snap, "Note")["idx"], "one\ntwo")
+        check("a newline in typed text does not submit", b.page.title(), "start")
+        snap = show("<textarea placeholder=Note></textarea>")
+        b.type(find(snap, "Note")["idx"], "one\ntwo\tthree")
+        check("and is still a newline where one fits",
+              b.page.evaluate("document.querySelector('textarea').value"),
+              "one\ntwo three")
+
+        show('<button onclick="document.title=\'PAID\'">Pay now</button><p id=d></p>')
+        b.page.evaluate("d.innerHTML = '<div role=dialog style=\"width:200px;"
+                        "height:99px\"><button>Close</button></div>'")
+        snap = b.snapshot()
+        attempt(snap, find(snap, "Close"))
+        check("a number means the control it was listed for", b.page.title(), "start")
+        check("a number that was never listed is refused",
+              attempt(snap, dict(snap.elements[0], idx=99)),
+              lambda s: s.startswith("refused"))
+
+        swap = "<button type=button onclick=\"document.title='HIT'\">%s</button>"
+        change = "document.querySelector('button').innerText = %r"
+        snap = show(swap % "Next")
+        b.page.evaluate(change % "Pay now")
+        check("a control that became a commit is left alone",
+              (attempt(snap, snap.elements[0])[:7], b.page.title()),
+              ("refused", "start"))
+        snap = show(swap % "Pay 10")
+        b.page.evaluate(change % "Pay 9000")
+        check("an approval does not carry to a changed control",
+              (attempt(snap, snap.elements[0], approved=True)[:7], b.page.title()),
+              ("refused", "start"))
+        snap = show(swap % "Pay 10")
+        attempt(snap, snap.elements[0], approved=True)
+        check("an unchanged one goes through", b.page.title(), "HIT")
+        check("Escape is not a commit",
+              act.needs_approval(commits, "press", None, submit="Escape")[0], False)
+        check("Enter still is",
+              act.needs_approval(commits, "press", None, submit="Enter")[0], True)
+    finally:
+        socket.getaddrinfo = real_lookup
+        b.close()
+        victim.shutdown()
+        victim.server_close()
 
 
 def main():
@@ -211,6 +344,8 @@ def main():
     finally:
         snap_browser.close()
 
+    hostile_pages(cfg)
+
     base = cfg["db_url"].rsplit("/", 1)[0]
     cfg["db_url"] = base + "/" + DB
     admin = db.connect({**cfg, "db_url": base + "/postgres"})
@@ -334,6 +469,31 @@ def main():
         for row in act.pending(conn):
             act.decide(conn, row["id"], "reject")
         act.wait(first, timeout=30)
+
+        # ------------------------------------ a task shaped by the archive is shown
+        print("\na task written after reading the archive is shown first")
+        words = "open https://shop.test/ and look up policy 4417"
+        for answer, ended in (("reject", "refused"), ("cancel", "cancelled"),
+                              ("approve", "done")):
+            tid, _ = act.start(dict(cfg, act_max_steps=1) if answer != "approve" else cfg,
+                               conn, words, confirm=True)
+            asked = wait_for(lambda: act.pending(conn) or None)
+            check("it shows every word that would leave",
+                  asked[0]["detail"].get("text") if asked else None, words)
+            if answer == "cancel":
+                act.cancel(tid)
+            else:
+                act.decide(conn, asked[0]["id"], answer)
+            if answer == "approve":     # the page's own submit button asks separately
+                more = wait_for(lambda: act.pending(conn) or None)
+                act.decide(conn, more[0]["id"], "approve")
+            act.wait(tid, timeout=30)
+            row = db.one(conn, "SELECT status, steps FROM act_tasks WHERE id = %s",
+                         (tid,))
+            check("%s: the task ends %s" % (answer, ended), row[0], ended)
+            check("%s: the web was used only if allowed" % answer, bool(row[1]),
+                  answer == "approve")
+            check("%s: no question is left behind" % answer, act.pending(conn), [])
 
         # ------------------------------------------------- 6. the concurrency cap
         print("\nlimits")
