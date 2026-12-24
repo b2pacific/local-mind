@@ -50,13 +50,18 @@ Three structural fences back that up rather than a careful prompt:
 
 ## Setup
 
-One virtualenv at `./.venv`:
+Python 3.11 or newer; the tests run on 3.11 and 3.14. macOS's own `python3` is older, so
+`brew install python@3.14` first. One virtualenv at `./.venv`:
 
 ```bash
-python3 -m venv .venv
+python3.14 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+python -m playwright install chromium   # the browser layer 16 drives
 ```
+
+To move an existing setup to a newer Python, stop the agent, rename `.venv` out of the way
+and run the same four lines. Nothing of yours lives in it.
 
 Or call the interpreter directly, which is what cron and launchd should do:
 
@@ -842,6 +847,8 @@ schema.sql      all fifteen layers, re-runnable, with its own migrations
 ## Tests
 
 ```bash
+python tests/run_all.py           # all of them, four at a time; GitHub runs this on every PR
+
 python tests/test_local_only.py   # the privacy invariant; no Postgres, no model, no network
 python tests/test_parsing.py      # MIME, HTML, quotes, classifier, chunking, chat exports
 python tests/smoke_db.py          # layers 1/2/5 end to end; Postgres, no model
