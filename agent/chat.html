@@ -164,14 +164,18 @@
 const $ = s => document.querySelector(s);
 const turns = $("#turns"), thread = $("#thread");
 let session = null, busy = false;
+// The newest turn on the page. null: take the next one reported as already shown.
+let shown = null;
 
 const esc = t => (t ?? "").replace(/[&<>"]/g, c =>
   ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 
 function render(turnsData){
+  // Something added while you are reading further up does not pull you down to it.
+  const atEnd = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80;
   turns.innerHTML = "";
   for (const t of turnsData) turns.append(bubble(t));
-  thread.scrollTop = thread.scrollHeight;
+  if (atEnd) thread.scrollTop = thread.scrollHeight;
 }
 
 function bubble(t){
@@ -315,7 +319,7 @@ function drawOverview(o){
   bits.push(`${o.verdicts} verdict${o.verdicts === 1 ? "" : "s"}`);
   if (o.gate) bits.push(o.gate.cutoff !== null
     ? `gate fitted on ${o.gate.labels}`
-    : `gate learning (${o.gate.labels}/${o.gate.labels + 1 > 0 ? "24" : "24"})`);
+    : `gate learning (${o.gate.labels}/${o.gate.min_labels})`);
   if (o.decisions) bits.push(`${o.decisions} awaiting you`);
   $("#stat").textContent = bits.join(" · ");
 }
@@ -344,14 +348,24 @@ async function api(path, body){
   return data;
 }
 
-async function boot(){
-  const s = await api("/api/state");
-  session = s.session;
-  render(s.turns);
-  drawQueue(s.queue); drawOverview(s.overview);
-  drawPasses(s.names, s.passes);
+const here = path => path + (session ? "?session=" + session : "");
+
+// A browser task answers minutes after the turn that started it, so the conversation
+// has to be watched like the panels are.
+function drawTurns(s){
+  if (busy || s.session !== session) return;
+  if (shown !== null && s.last !== shown) render(s.turns);
+  shown = s.last;
+}
+
+async function refresh(){
+  const asked = session, s = await api(here("/api/state"));
+  if (session === null){ session = s.session; shown = -1; }
+  if (asked === null || asked === session) drawTurns(s);
+  drawQueue(s.queue); drawOverview(s.overview); drawPasses(s.names, s.passes);
   drawDecisions(s.reviews || []); drawGroups(s.groups || []);
   drawScheduler(s.scheduler); drawActing(s.act);
+  return s;
 }
 
 $("#composer").addEventListener("submit", async ev => {
@@ -368,6 +382,7 @@ $("#composer").addEventListener("submit", async ev => {
   turns.append(pending);
   thread.scrollTop = thread.scrollHeight;
 
+  let answered = false;
   const started = Date.now();
   const tick = setInterval(() => {
     pending.querySelector(".body").textContent =
@@ -380,12 +395,18 @@ $("#composer").addEventListener("submit", async ev => {
     pending.replaceWith(bubble({role:"agent", text:r.text, steps:r.steps,
                                 sources:r.sources, turn:r.turn}));
     drawQueue(r.queue); drawOverview(r.overview);
+    answered = true;
   } catch (e) {
+    if (!input.value) input.value = text;          // so it can simply be sent again
     pending.classList.remove("pending");
     pending.querySelector(".body").textContent = "That did not go through: " + e.message;
   } finally {
     clearInterval(tick);
     busy = false; $("#send").disabled = false;
+    // As stored, with anything that arrived meanwhile. A failure is only on this page,
+    // so there it is left standing.
+    shown = answered ? -1 : null;
+    refresh().catch(() => {});
     thread.scrollTop = thread.scrollHeight;
     input.focus();
   }
@@ -493,31 +514,23 @@ let polling = null;
 function poll(){
   clearInterval(polling);
   polling = setInterval(async () => {
-    const s = await api("/api/state");
-    drawQueue(s.queue); drawOverview(s.overview); drawPasses(s.names, s.passes);
-    drawDecisions(s.reviews || []); drawGroups(s.groups || []);
-    drawScheduler(s.scheduler); drawActing(s.act);
-    if (!s.passes.running) clearInterval(polling);
+    try {
+      const s = await refresh();
+      if (!s.passes.running){ clearInterval(polling); polling = null; }
+    } catch {}
   }, 2500);
 }
 
 $("#fresh").addEventListener("click", async () => {
   const r = await api("/api/session", {});
-  session = r.session; render([]);
+  session = r.session; render([]); shown = 0;
   $("#input").focus();
 });
 
-boot();
+refresh().catch(e => { $("#stat").textContent = e.message; });
 // The scheduler works while the page is open, so the panels refresh on their own.
-setInterval(async () => {
-  if (busy || polling) return;
-  try {
-    const s = await api("/api/state");
-    drawQueue(s.queue); drawOverview(s.overview);
-    drawDecisions(s.reviews || []); drawGroups(s.groups || []);
-    drawScheduler(s.scheduler); drawPasses(s.names, s.passes);
-    drawActing(s.act);
-  } catch {}
+setInterval(() => {
+  if (!busy && !polling) refresh().catch(() => {});
 }, 20000);
 
 // A task that has stopped to ask something is holding a browser open while it waits,
@@ -528,8 +541,10 @@ setInterval(async () => {
 setInterval(async () => {
   if (!actLive && !busy) return;
   try {
-    const s = await api("/api/queue");
+    const s = await api(here("/api/queue"));
     drawActing(s.act); drawQueue(s.queue); drawOverview(s.overview);
+    // It just finished: fetch what it said, a moment after it is written.
+    if (!busy && !actLive) setTimeout(() => refresh().catch(() => {}), 800);
   } catch {}
 }, 3000);
 </script>

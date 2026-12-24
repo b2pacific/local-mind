@@ -279,7 +279,7 @@ class Snapshot:
 
 
 class Browser:
-    """One Chromium, one tab, one profile on disk.
+    """One Chromium, one tab at a time, one profile on disk.
 
     The profile is persistent and the window is visible on purpose. A site you have to
     log into is the normal case, and the way you log this agent in is to watch it open
@@ -298,6 +298,7 @@ class Browser:
         self._fence = None
         self._nodes = None      # the listed elements themselves, in the page
         self.page = None
+        self._under = []        # the tabs this one was opened from, nearest last
 
     def start(self):
         from playwright.sync_api import sync_playwright
@@ -343,12 +344,14 @@ class Browser:
             except Exception:                               # noqa: BLE001
                 pass            # a tab that already died must not mask the real result
         self._pw = self._ctx = self._fence = self._nodes = self.page = None
+        self._under = []
 
     # ------------------------------------------------------------------ reading
 
     def snapshot(self):
         limit = int(self.cfg["act_max_elements"])
         self._nodes = None
+        self._follow()
         if urlparse(self.page.url).scheme in ("http", "https", "file"):
             try:
                 check_url(self.page.url)
@@ -371,6 +374,20 @@ class Browser:
         if len(text) > budget:
             text = text[:budget] + "\n... (page text truncated)"
         return Snapshot(self.page.url, self.page.title(), elements, dialog, text)
+
+    def _follow(self):
+        """Move to the tab a click opened, or back when the current one closed itself.
+
+        A link that opens a new tab leaves the old page exactly as it was, which reads
+        as a click that did nothing, and it gets clicked again.
+        """
+        for page in self._ctx.pages:
+            if page is not self.page and page not in self._under:
+                self._under.append(self.page)
+                self.page = page
+                self.settle()
+        while self.page.is_closed() and self._under:
+            self.page = self._under.pop()
 
     def settle(self):
         """Wait for the page to stop moving, but never fail because it did not.
@@ -414,6 +431,8 @@ class Browser:
         el.scroll_into_view_if_needed()
         el.click()
         self.settle()
+        if not self.page.is_closed():
+            self.page.wait_for_timeout(200)     # a new tab is reported a moment later
         return "clicked [%s]" % idx
 
     def type(self, idx, text, submit=False):
@@ -464,5 +483,10 @@ class Browser:
         return "scrolled %d" % int(amount)
 
     def back(self):
-        self.page.go_back(wait_until="domcontentloaded")
+        was = self.page.url
+        moved = self.page.go_back(wait_until="domcontentloaded")
+        if moved is None and self.page.url == was and self._under:
+            # Nothing before this in its own tab: it was opened from another one.
+            self.page.close()
+            self._follow()
         return "went back to %s" % self.page.url

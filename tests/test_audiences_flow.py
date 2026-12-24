@@ -18,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from agent import audiences, db, identity, ingest, segment      # noqa: E402
+from agent import audiences, db, identity, ingest, llm, segment # noqa: E402
 from agent.config import load                                   # noqa: E402
 from agent.sources import gmail                                  # noqa: E402
 
@@ -166,6 +166,42 @@ def main():
                               "'friend', 'work_colleague', 'startup_professional')) "
                               "FROM entities WHERE NOT is_me"),
               lambda v: v is not True)
+
+        # ------------------------------- a group keeps its name, and its own identity
+        def named():
+            return dict(db.all_rows(conn, "SELECT key, name FROM audience_clusters"))
+
+        before, asked, real = named(), [], llm.json_object
+        llm.json_object = lambda *a, **kw: asked.append(1) or real(*a, **kw)
+        try:
+            audiences.run_cluster(cfg, conn)
+            audiences.run_name(cfg, conn)
+            check("a second run keeps every name, and asks for none",
+                  (named(), asked), (before, []))
+            # Every way of having lost one group and kept the rest under any key.
+            kept = []
+            for lost in sorted(before):
+                for taken in range(1, k + 1):
+                    with conn.cursor() as cur:
+                        cur.execute("DELETE FROM audience_clusters WHERE key = %s",
+                                    (lost,))
+                        cur.execute("UPDATE audience_clusters SET key = 'moving' "
+                                    "WHERE id = (SELECT max(id) FROM audience_clusters)")
+                        cur.execute("UPDATE audience_clusters SET key = 'spare_' || id "
+                                    "WHERE key = %s", ("group_%d" % taken,))
+                        cur.execute("UPDATE audience_clusters SET key = %s "
+                                    "WHERE key = 'moving'", ("group_%d" % taken,))
+                    audiences.run_cluster(cfg, conn)
+                    kept.append(len(named()))
+                    with conn.cursor() as cur:
+                        cur.execute("DELETE FROM audience_clusters")
+                    audiences.run_cluster(cfg, conn)
+            check("a new group never takes over an existing one",
+                  set(kept), {k})
+            audiences.run_name(cfg, conn)
+            check("names are never shared", len(set(named().values())), k)
+        finally:
+            llm.json_object = real
 
         # ----------------------------------------------- 4. my own say-so outranks it
         victim = db.one(conn, "SELECT id, audience FROM entities "

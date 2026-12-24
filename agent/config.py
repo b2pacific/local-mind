@@ -179,6 +179,15 @@ DEFAULTS = {
 }
 
 
+class Unavailable(Exception):
+    """The model server or the database is not answering just now.
+
+    Not `die`: that is for a mistake someone has to fix, and it ends the process. This
+    may be over in a minute, so whoever is running decides. The command line stops, the
+    scheduler tries again, and the chat says so.
+    """
+
+
 def die(msg):
     print("error: " + msg, file=sys.stderr)
     raise SystemExit(1)

@@ -30,10 +30,10 @@ import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, urlsplit
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 from . import act, daemon, db, gate, identity, reason
-from .config import die, log
+from .config import Unavailable, die, log
 
 PAGE = Path(__file__).with_name("chat.html")
 MAX_BODY = 64 * 1024
@@ -52,9 +52,31 @@ def latest_session(conn):
 
 
 def history(conn, session_id, limit=200):
+    """The latest `limit` turns, oldest first."""
     return db.all_rows(
         conn, "SELECT role, text, steps, sources, created_at, id FROM chat_turns "
-              "WHERE session_id = %s ORDER BY id LIMIT %s", (session_id, limit))
+              "WHERE session_id = %s ORDER BY id DESC LIMIT %s",
+        (session_id, limit))[::-1]
+
+
+def last_turn(conn, session_id):
+    """The newest turn's id, so the page can tell that something was added."""
+    return db.scalar(conn, "SELECT max(id) FROM chat_turns WHERE session_id = %s",
+                     (session_id,)) or 0
+
+
+def _session(conn, wanted):
+    """The conversation the page has open, or the latest when it names none.
+
+    A browser task can finish in an older conversation, which makes that one the
+    latest, and the page must not be switched to it mid-sentence.
+    """
+    if str(wanted or "").isdigit():
+        found = db.scalar(conn, "SELECT id FROM chat_sessions WHERE id = %s",
+                          (int(wanted),))
+        if found:
+            return found
+    return latest_session(conn) or new_session(conn)
 
 
 def add_turn(conn, session_id, role, text, steps=None, sources=None):
@@ -291,7 +313,7 @@ class Passes:
                 ok = daemon.run_pass(self.cfg, conn, name)
             finally:
                 conn.close()
-        except Exception as e:                              # noqa: BLE001
+        except (Exception, SystemExit) as e:                # noqa: BLE001
             self.last = {"name": name, "ok": False, "detail": str(e)[:200]}
         else:
             self.last = {"name": name, "ok": bool(ok),
@@ -380,10 +402,34 @@ def handler(cfg, passes, agent=None):
                 self._send({"error": why}, 403)
             return bool(why)
 
+        def _answer(self, work):
+            """Whatever goes wrong, the page is told rather than left waiting."""
+            try:
+                return work()
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True            # the page went away
+                return None
+            except Unavailable as e:
+                status, why = 503, str(e)
+            except SystemExit:
+                status, why = 500, "the agent is not set up right; its log says how"
+            except Exception as e:                          # noqa: BLE001
+                status, why = 500, str(e) or e.__class__.__name__
+            log(cfg, "chat: request failed: %s" % why)
+            self.close_connection = True
+            return self._send({"error": why}, status)
+
         def do_GET(self):
+            return self._answer(self._get)
+
+        def do_POST(self):
+            return self._answer(self._post)
+
+        def _get(self):
             if self._refused():
                 return None
             path = urlparse(self.path).path
+            wanted = parse_qs(urlparse(self.path).query).get("session", [""])[0]
             if path in ("/", "/index.html"):
                 if not PAGE.exists():
                     return self._send({"error": "chat.html is missing"}, 500)
@@ -391,9 +437,10 @@ def handler(cfg, passes, agent=None):
             conn = self._conn()
             try:
                 if path == "/api/state":
-                    session_id = latest_session(conn) or new_session(conn)
+                    session_id = _session(conn, wanted)
                     return self._send({
                         "session": session_id,
+                        "last": last_turn(conn, session_id),
                         "turns": _with_turn_ids(history(conn, session_id)),
                         "queue": queue(conn),
                         "overview": overview(cfg, conn),
@@ -406,7 +453,10 @@ def handler(cfg, passes, agent=None):
                         else {"running": False, "enabled": False},
                     })
                 if path == "/api/queue":
-                    return self._send({"queue": queue(conn),
+                    session_id = _session(conn, wanted)
+                    return self._send({"session": session_id,
+                                       "last": last_turn(conn, session_id),
+                                       "queue": queue(conn),
                                        "reviews": reviews(conn),
                                        "act": act.state(conn),
                                        "overview": overview(cfg, conn)})
@@ -414,7 +464,7 @@ def handler(cfg, passes, agent=None):
             finally:
                 conn.close()
 
-        def do_POST(self):
+        def _post(self):
             if self._refused(post=True):
                 return None
             path = urlparse(self.path).path
@@ -425,8 +475,7 @@ def handler(cfg, passes, agent=None):
                     message = (data.get("message") or "").strip()
                     if not message:
                         return self._send({"error": "empty message"}, 400)
-                    session_id = data.get("session") or latest_session(conn) \
-                        or new_session(conn)
+                    session_id = _session(conn, data.get("session"))
                     log(cfg, "chat: %s" % message[:120])
                     result = turn(cfg, conn, session_id, message)
                     return self._send({"session": session_id, **result,
@@ -544,7 +593,7 @@ def transcript(cfg, conn, session_id=None, limit=50):
     """The last conversation, on the command line, for when the page is not open."""
     session_id = session_id or latest_session(conn)
     if not session_id:
-        print("no conversation yet. Run: python -m agent chat")
+        print("no conversation yet. Run: python -m agent start")
         return
     rows = history(conn, session_id, limit)
     if not rows:

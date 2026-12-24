@@ -37,7 +37,7 @@ import time
 from datetime import datetime, timezone
 
 from . import db, llm
-from .config import log
+from .config import Unavailable, log
 from .drivers import web
 
 # The session a chat turn is running in, so a task started from the page can post its
@@ -381,6 +381,28 @@ def _finish(conn, task_id, status, result, steps):
         cur.execute("UPDATE act_tasks SET status = %s, result = %s, steps = %s, "
                     "ended_at = now() WHERE id = %s",
                     (status, result, json.dumps(steps), int(task_id)))
+
+
+def recover(conn):
+    """Close whatever the last run left open. Returns how many tasks that was.
+
+    A task lives in a thread, so one still marked running when the agent starts is
+    running nowhere, and its question would wait on the page for good.
+    """
+    from . import chat
+    why = "The agent stopped before this was finished. Ask again to start it over."
+    rows = db.all_rows(
+        conn, "UPDATE act_tasks SET status = 'failed', result = %s, ended_at = now() "
+              "WHERE status IN ('running', 'waiting') RETURNING id, task, session_id",
+        (why,))
+    with conn.cursor() as cur:
+        cur.execute("UPDATE agent_actions SET status = 'rejected' "
+                    "WHERE kind = 'proposal' AND status = 'proposed'")
+    for _task_id, text, session_id in rows:
+        if session_id:
+            chat.add_turn(conn, session_id, "agent", "Failed — %s\n\n%s" % (text, why),
+                          steps=[{"tool": "browse", "args": {"task": text}}])
+    return len(rows)
 
 
 def _set_status(conn, task_id, status):
@@ -752,6 +774,9 @@ def _run(cfg, task, driver_name="web"):
                       + _so_far(snap))
     except web.Blocked as e:
         status, result = "refused", str(e)
+    except Unavailable as e:
+        status, result = "failed", str(e)
+        log(cfg, "act task %s stopped: %s" % (task.id, e))
     except Exception as e:                                  # noqa: BLE001
         status, result = "failed", "the browser failed: %s" % e
         log(cfg, "act task %s crashed: %s" % (task.id, e))

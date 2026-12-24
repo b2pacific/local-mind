@@ -12,6 +12,7 @@ import textwrap
 from datetime import datetime, timedelta, timezone
 
 from . import db, retrieve
+from .config import Unavailable
 
 MAX_CHARS = 4000            # one observation's budget, so a tool cannot flood the ctx
 
@@ -422,6 +423,8 @@ def run_tool(cfg, conn, name, args, cite):
         args = {"query": str(args)}
     try:
         return entry[0](cfg, conn, args, cite)
+    except Unavailable:
+        raise                       # no other way to try: nothing can answer
     except Exception as e:                                  # noqa: BLE001
         # A tool error is an observation, not a crash: the model can try another way.
         return "%s failed: %s" % (name, e)

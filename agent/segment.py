@@ -232,5 +232,5 @@ def run(cfg, conn, limit=None, rebuild=False):
           % (done, added, total))
     if unlabeled:
         print("  %d segment(s) have no audience yet and will be skipped.\n"
-              "  label them with:  python -m agent audience" % unlabeled)
+              "  the audiences pass labels them; it runs from the page" % unlabeled)
     return added

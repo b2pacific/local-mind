@@ -122,8 +122,25 @@ def _vote(vector, pool, k, floor):
     return sum(sim * label for sim, label in near) / weight
 
 
+def _embed_missing(cfg, conn, limit=200):
+    """A ruling whose turn has no embedding: made while the model was down, or before
+    `reset --derived` dropped the old model's vectors. The text is enough to redo it."""
+    rows = db.all_rows(
+        conn, "SELECT id, text FROM chat_turns WHERE role = 'user' "
+              "AND needed IS NOT NULL AND embedding IS NULL ORDER BY id DESC LIMIT %s",
+        (limit,))
+    if not rows:
+        return
+    vectors = llm.embed(cfg, [text for _i, text in rows])
+    with conn.cursor() as cur:
+        for (turn_id, _t), vector in zip(rows, vectors):
+            cur.execute("UPDATE chat_turns SET embedding = %s WHERE id = %s",
+                        (db.vec_literal(vector), turn_id))
+
+
 def run_fit(cfg, conn):
     """Choose k, the similarity floor and the cut-off together, by leave-one-out F1."""
+    _embed_missing(cfg, conn)
     pool = labelled(conn)
     need = int(cfg["gate_min_labels"])
     if len(pool) < need:
@@ -239,6 +256,7 @@ def status(cfg, conn):
     row = db.one(conn, "SELECT metrics FROM attention_weights WHERE name = %s", (KEY,))
     out = {
         "labels": len(pool),
+        "min_labels": int(cfg["gate_min_labels"]),
         "needed": sum(1 for _v, y in pool if y >= 0.5),
         "ruled": db.scalar(conn, "SELECT count(*) FROM chat_turns "
                                  "WHERE needed IS NOT NULL") or 0,

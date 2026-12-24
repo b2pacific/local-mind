@@ -774,7 +774,7 @@ def inbox(cfg, conn, limit=20):
         fitted = weights(conn)
         if not fitted:
             print("nothing escalated. Nothing is trained yet: "
-                  "python -m agent attention build")
+                  "run the attention pass from the page")
         else:
             print("nothing escalated. The queue is empty.")
         return
@@ -786,7 +786,7 @@ def inbox(cfg, conn, limit=20):
             print("     why: %s" % reason)
         for quote in (evidence or [])[:2]:
             print("     > %s" % _norm(quote)[:120])
-    print("\n%d waiting. Teach it:  python -m agent inbox --right <id> | --wrong <id>"
+    print("\n%d waiting. Teach it from the queue on the page."
           % len(rows))
 
 
@@ -838,7 +838,7 @@ def learned(cfg, conn, top=25):
     """The weights themselves: what the archive taught it to care about."""
     fitted = weights(conn)
     if not fitted:
-        print("nothing trained yet. Run: python -m agent attention build")
+        print("nothing trained yet. Run the attention pass from the page")
         return
     w, b, _mean, _std, cutoff = fitted
     print("# every number below was fitted, not written\n")

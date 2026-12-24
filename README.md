@@ -144,8 +144,8 @@ The scheduler runs ten passes, each on its own clock (seconds, in `config.json`)
 | `signals` | 3600 | asks Gmail what you did with each message: trashed, archived, starred, read |
 | `audiences` | 86400 | clusters correspondents by how you write to them |
 | `persona` | 86400 | segments conversations, learns how you write, rewrites the persona when something changed |
-| `prefs` | 86400 | what you like, from everything archived |
 | `attention` | 900 | fits what is worth telling you about, and queues it |
+| `prefs` | 86400 | what you like, from everything archived; weighed by what `attention` fitted |
 | `gate` | 3600 | refits whether a message needs the archive at all |
 | `brief` | 0 | **off.** No daily summary; the agent speaks up instead |
 
@@ -158,7 +158,9 @@ worth its gRPC dependency and service-account key only once something acts on ma
 moment it lands; today the agent only reads.
 
 A pass that fails is logged and left for its next turn — an unreachable Gmail or a busy
-model never stops the loop. Each run is checkpointed in `sync_state`, so a restart
+model never stops the loop, and neither does Postgres restarting: it reconnects. While
+the model is down the chat says so, and your message stays in the box to send again.
+Each run is checkpointed in `sync_state`, so a restart
 picks up where it left off rather than replaying the day. `Ctrl-C` or `SIGTERM` stops
 after the current pass.
 
@@ -175,9 +177,10 @@ is no `status` command any more.
 
 ```bash
 python -m agent reset               # reports what would go; deletes nothing
-python -m agent reset --yes         # empties all 18 tables, resets id sequences
-python -m agent reset --derived --yes   # keeps the event log, entities and your
-                                        # merges and audience labels; rebuilds the rest
+python -m agent reset --yes         # empties every table, resets id sequences
+python -m agent reset --derived --yes   # keeps the event log, entities, conversations,
+                                        # and your merges, labels and verdicts;
+                                        # rebuilds the rest
 ```
 
 The schema survives either way, so no `db-init` afterwards. A full reset also clears the

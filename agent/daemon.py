@@ -15,7 +15,7 @@ from .config import log
 
 STATE_KEY = "schedule"
 ORDER = ["sync", "signals", "extract", "episodes", "audiences", "persona",
-         "prefs", "attention", "gate", "brief"]
+         "attention", "prefs", "gate", "brief"]      # prefs weighs by what attention fits
 
 
 def _sync(cfg, conn):
@@ -97,18 +97,35 @@ def loop(cfg, conn, stop, tasks=None):
     `runtime.py` calls this on a thread of its own while the chat holds the main one;
     `serve` calls it directly after installing signal handlers. Both share this body so
     the schedule behaves the same whoever is hosting it.
+
+    `conn` may be None, and may die: Postgres restarts, a laptop sleeps. The loop then
+    opens one of its own and carries on, because nothing else would restart it.
     """
+    mine, trouble = None, None
     tasks = tasks or ORDER
     log(cfg, "scheduler: %s" % ", ".join(
         "%s every %ds" % (t, cfg["schedule"].get(t, 0)) for t in tasks
         if int(cfg["schedule"].get(t, 0)) > 0))
     tick = max(5, int(cfg["serve_tick_s"]))
     while not stop.is_set():
-        for task in [t for t in due(cfg, conn) if t in tasks]:
-            if stop.is_set():
-                break
-            run_pass(cfg, conn, task)
+        try:
+            if conn is None or conn.closed:
+                conn = mine = db.connect(cfg)
+            for task in [t for t in due(cfg, conn) if t in tasks]:
+                if stop.is_set():
+                    break
+                run_pass(cfg, conn, task)
+            if trouble:
+                log(cfg, "scheduler: back to normal")
+            trouble = None
+        except (Exception, SystemExit) as e:                # noqa: BLE001
+            # Said once, not every tick for as long as it lasts.
+            if str(e) != trouble:
+                log(cfg, "scheduler: %s; will keep trying" % e)
+            trouble = str(e)
         stop.wait(tick)
+    if mine is not None:
+        mine.close()
     log(cfg, "scheduler stopped")
 
 
