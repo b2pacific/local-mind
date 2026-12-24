@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse, urlsplit
 
-from . import act, daemon, db, gate, identity, reason
+from . import act, daemon, db, extract, gate, identity, reason
 from .config import Unavailable, die, log
 
 PAGE = Path(__file__).with_name("chat.html")
@@ -221,6 +221,36 @@ def decide(conn, review_id, action):
                     ("merged" if action == "merge" else "rejected", review_id))
     return db.scalar(conn, "SELECT count(*) FROM identity_review "
                            "WHERE status = 'open'") or 0
+
+
+def commitments(conn, limit=12):
+    """What is outstanding, what looks finished, and what I closed lately.
+
+    Suggestions come first because they are questions, then whatever is due soonest.
+    """
+    def shape(rows):
+        return [{"id": cid, "mine": direction == "i_owe", "what": what,
+                 "who": who or "", "due": due.strftime("%d %b %Y") if due else "",
+                 "late": bool(late), "said": made.strftime("%d %b %Y") if made else "",
+                 "quote": quote or "", "status": status}
+                for cid, direction, what, who, due, late, made, quote, status in rows]
+
+    cols = ("SELECT c.id, c.direction, c.description, p.display_name, c.due_at, "
+            "       c.due_at < current_date, s.ts, c.suggested_quote, c.status "
+            "FROM commitments c LEFT JOIN entities p ON p.id = c.counterparty_entity_id "
+            "LEFT JOIN events s ON s.id = c.source_event_id ")
+    return {
+        "open": shape(db.all_rows(
+            conn, cols + "WHERE c.status = 'open' "
+                         "ORDER BY c.suggested_quote IS NULL, c.due_at NULLS LAST, "
+                         "         s.ts DESC NULLS LAST, c.id LIMIT %s", (limit,))),
+        "total": db.scalar(conn, "SELECT count(*) FROM commitments "
+                                 "WHERE status = 'open'") or 0,
+        # Long enough to notice a misclick, not a second list to look after.
+        "closed": shape(db.all_rows(
+            conn, cols + "WHERE c.closed_at > now() - interval '1 day' "
+                         "ORDER BY c.closed_at DESC LIMIT 3")),
+    }
 
 
 def groups(conn, limit=12, per_group=10):
@@ -446,6 +476,7 @@ def handler(cfg, passes, agent=None):
                         "overview": overview(cfg, conn),
                         "reviews": reviews(conn),
                         "groups": groups(conn),
+                        "commitments": commitments(conn),
                         "passes": passes.state(),
                         "act": act.state(conn),
                         "names": sorted(daemon.PASSES),
@@ -502,6 +533,11 @@ def handler(cfg, passes, agent=None):
                     return self._send({"left": left, "reviews": reviews(conn),
                                        "groups": groups(conn),
                                        "overview": overview(cfg, conn)})
+                if path == "/api/commitment":
+                    if extract.answer(conn, int(data.get("id") or 0),
+                                      data.get("said")) is None:
+                        return self._send({"error": "no such commitment"}, 400)
+                    return self._send({"commitments": commitments(conn)})
                 if path == "/api/needed":
                     total = gate.rule(conn, int(data.get("turn") or 0),
                                       bool(data.get("needed")))

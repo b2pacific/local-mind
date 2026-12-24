@@ -114,7 +114,8 @@ KEEP_ON_DERIVED = {"events", "event_signals", "entities", "identifiers",
 # layer got through events it is about to be given again.
 KEEP_STATE = ["gmail", "gmail_signals", "chat_times_fixed"]
 # Rows of a rebuilt table that are my own say-so, and stay.
-KEEP_ROWS = {"escalations": "status IN ('right', 'wrong')"}
+KEEP_ROWS = {"escalations": "status IN ('right', 'wrong')",
+             "commitments": "status <> 'open'"}
 
 
 def cmd_reset(cfg, conn, a):
@@ -130,7 +131,7 @@ def cmd_reset(cfg, conn, a):
                                          if table in some else ""))))
         if a.derived:
             print("\nkept: " + ", ".join(sorted(KEEP_ON_DERIVED))
-                  + ", and the escalations you ruled on")
+                  + ", and the escalations and commitments you ruled on")
         print("\nnothing was deleted. Re-run with --yes to go ahead.")
         return
     with conn.transaction(), conn.cursor() as cur:

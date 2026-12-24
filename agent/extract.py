@@ -2,8 +2,12 @@
 
 A fact is never overwritten. A new value for the same predicate closes the old row's
 valid_to, so the history of "where did they work" survives the next job change.
+
+A commitment is closed by me and nobody else. `check_open` reads what was said after it
+was made and, where a message shows it was done, puts that message in front of me.
 """
 import json
+import re
 
 from . import db
 from . import llm
@@ -77,6 +81,32 @@ SCHEMA = {
 }
 
 MAX_TEXT = 6000
+
+CLOSE_PROMPT = """{WHO} said they would do this, on {DATE}:
+
+  {WHAT}
+
+These messages came later:
+
+{MESSAGES}
+
+Does one of them show that it has now been done? It counts if someone says it is done,
+sent, paid or finished, or if someone confirms receiving it. It does not count if it is
+promised again, asked about, planned, delayed, or about something else.
+
+If one does, copy the words that show it, exactly as written, into "quote". If none
+does, set "done" to false and leave "quote" empty. When unsure, it is not done.
+
+JSON shape:
+{"done": false, "quote": ""}"""
+
+CLOSE_SCHEMA = {
+    "type": "object",
+    "properties": {"done": {"type": "boolean"}, "quote": {"type": "string"}},
+    "required": ["done", "quote"],
+}
+CLOSE_MESSAGES = 8          # later messages shown at once; the rest wait their turn
+CLOSE_CHARS = 700           # of each
 
 
 def _mock(text):
@@ -184,9 +214,29 @@ def save_fact(conn, subject_id, predicate, value, confidence, ts, event_id):
     return True
 
 
+def _words(text):
+    return set(re.findall(r"\w+", (text or "").lower()))
+
+
+def _already_closed(conn, direction, description, event_id):
+    """Did I close this one, perhaps when it was worded differently?
+
+    After `reset --derived` every message is read again, and the model does not phrase a
+    thing the same way twice. Matching the wording alone would bring it back.
+    """
+    new = _words(description)
+    for (old,) in db.all_rows(
+            conn, "SELECT description FROM commitments WHERE source_event_id = %s "
+                  "AND direction = %s AND status <> 'open'", (event_id, direction)):
+        both = _words(old)
+        if new and len(new & both) * 2 >= len(new | both):
+            return True
+    return False
+
+
 def save_commitment(conn, me_id, other_id, direction, description, due, ts, event_id):
     description = str(description or "").strip()[:500]
-    if not description:
+    if not description or _already_closed(conn, direction, description, event_id):
         return False
     with conn.cursor() as cur:
         cur.execute(
@@ -259,3 +309,86 @@ def run(cfg, conn, limit=None):
     print("\nextract: %d event(s) read -> %d new fact(s), %d commitment(s); "
           "%d still queued" % (done, facts, commits, left or 0))
     return done
+
+
+# What was said after a commitment was made, in its conversation or with its person, and
+# has not been read for this before.
+LATER = ("e.kind = 'human' AND e.text <> '' AND e.id > c.checked_event_id "
+         "AND (e.ts, e.id) > (s.ts, s.id) "
+         "AND ((e.source = s.source AND e.thread_id = s.thread_id) OR EXISTS ("
+         "  SELECT 1 FROM event_entities ee WHERE ee.event_id = e.id "
+         "    AND ee.entity_id = c.counterparty_entity_id))")
+
+
+def _flat(text):
+    return " ".join((text or "").split()).lower()
+
+
+def check_open(cfg, conn, limit=None):
+    """Look for messages that show an open commitment was kept. Returns how many.
+
+    It closes nothing. What it finds is stored as a quote for me to say yes or no to,
+    and a quote that is not in the message, word for word, is not stored at all.
+    """
+    limit = int(limit if limit is not None else cfg["commitment_check_limit"])
+    rows = db.all_rows(
+        conn,
+        "SELECT c.id, c.direction, c.description, s.ts, p.display_name "
+        "FROM commitments c JOIN events s ON s.id = c.source_event_id "
+        "LEFT JOIN entities p ON p.id = c.counterparty_entity_id "
+        "WHERE c.status = 'open' AND c.suggested_quote IS NULL "
+        "  AND EXISTS (SELECT 1 FROM events e WHERE " + LATER + ") "
+        "ORDER BY c.checked_event_id, c.id LIMIT %s", (limit,))
+    me = cfg.get("my_name") or "Me"
+    found = 0
+    for cid, direction, what, made, other in rows:
+        later = db.all_rows(
+            conn, "SELECT e.id, e.ts, e.from_me, e.sender, left(e.text, %s) "
+                  "FROM events e, commitments c JOIN events s ON s.id = c.source_event_id "
+                  "WHERE c.id = %s AND " + LATER + " ORDER BY e.id LIMIT %s",
+            (CLOSE_CHARS, cid, CLOSE_MESSAGES))
+        messages = "\n\n".join(
+            "[%s] %s: %s" % (ts.strftime("%Y-%m-%d"), me if mine else (sender or other),
+                             text)
+            for _id, ts, mine, sender, text in sorted(later, key=lambda r: (r[1], r[0])))
+        data = llm.json_object(
+            cfg, CLOSE_PROMPT.replace("{WHO}", me if direction == "i_owe"
+                                      else other or "Someone")
+                             .replace("{DATE}", made.strftime("%Y-%m-%d"))
+                             .replace("{WHAT}", what)
+                             .replace("{MESSAGES}", messages),
+            CLOSE_SCHEMA, tag="close_%d" % cid, system=SYSTEM,
+            mock=lambda: json.dumps({"done": False, "quote": ""}))
+        if data is None:
+            continue                        # unread, so it is tried again next pass
+        quote = " ".join(str(data.get("quote") or "").split()).strip("\"' ")
+        shown = [r[0] for r in later if len(quote) > 3 and _flat(quote) in _flat(r[4])]
+        said = data.get("done") is True and shown
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE commitments SET checked_event_id = %s, suggested_quote = %s, "
+                "    suggested_event_id = %s WHERE id = %s AND status = 'open'",
+                (max(r[0] for r in later), quote[:300] if said else None,
+                 shown[0] if said else None, cid))
+        found += 1 if said else 0
+    if rows:
+        print("commitments: %d checked against newer messages, %d look done"
+              % (len(rows), found))
+    return found
+
+
+# What I can say about one. "keep" turns down a suggestion and leaves it open.
+ANSWERS = {"done": "done", "dropped": "dropped", "open": "open", "keep": "open"}
+
+
+def answer(conn, commitment_id, said):
+    """My word on a commitment: the only thing that closes one, or opens it again."""
+    status = ANSWERS.get(said)
+    if not status:
+        return None
+    return db.scalar(
+        conn, "UPDATE commitments SET status = %s, suggested_quote = NULL, "
+              "    suggested_event_id = NULL, "
+              "    closed_at = CASE WHEN %s THEN NULL ELSE now() END "
+              "WHERE id = %s RETURNING status",
+        (status, status == "open", commitment_id))

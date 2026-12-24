@@ -242,6 +242,61 @@ def main():
                                                        "until": "2025-03-11"}, cite),
               True)
 
+        # ------------------------------------------------- closing a commitment
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM commitments")
+        first, reply = [db.scalar(conn, "SELECT id FROM events WHERE external_id = %s",
+                                  (x,)) for x in ("a1", "a2")]
+        rahul = db.scalar(conn, "SELECT id FROM entities WHERE display_name LIKE 'Rahul%%'")
+        when = db.scalar(conn, "SELECT ts FROM events WHERE id = %s", (first,))
+        extract.save_commitment(conn, me_id, rahul, "i_owe", "send the signed lease",
+                                None, when, first)
+
+        def lease():
+            return db.one(conn, "SELECT status, suggested_quote, suggested_event_id "
+                                "FROM commitments WHERE description LIKE '%%signed lease%%'")
+
+        prompts = []
+
+        def says(**reply_):
+            def fake(_cfg, prompt, *_a, **_k):
+                prompts.append(prompt)
+                return reply_ or None
+            llm.json_object = fake
+            try:
+                return extract.check_open(cfg, conn)
+            finally:
+                llm.json_object = real
+
+        check("a reply that cannot be read is tried again", (says(), says()), (0, 0))
+        check("it was asked both times", len(prompts), 2)
+        check("it is shown only what came later",
+              ("before 20 March" in prompts[0], "I moved to Lisbon" in prompts[0]),
+              (True, False))
+        check("a quote nobody wrote is not evidence",
+              (says(done=True, quote="I have sent it all"), lease()),
+              (0, ("open", None, None)))
+        check("a message is only paid for once",
+              (says(done=True, quote="signed lease"), len(prompts)), (0, 3))
+        with conn.cursor() as cur:
+            cur.execute("UPDATE commitments SET checked_event_id = 0")
+        check("a real quote is a question, not an answer",
+              (says(done=True, quote="the Signed  lease"), lease()),
+              (1, ("open", "the Signed lease", reply)))
+        shown = tools.run_tool(cfg, conn, "open_commitments", {}, cite)
+        check("the chat hears it is unconfirmed", "not confirmed" in shown, True)
+        cid = db.scalar(conn, "SELECT id FROM commitments")
+        check("not yet leaves it open and stops asking",
+              (extract.answer(conn, cid, "keep"), lease(),
+               says(done=True, quote="signed lease")), ("open", ("open", None, None), 0))
+        check("done closes it", (extract.answer(conn, cid, "done"), lease()[0]),
+              ("done", "done"))
+        check("nothing else is an answer", extract.answer(conn, cid, "delete"), None)
+        check("reworded, it stays closed", extract.save_commitment(
+            conn, me_id, rahul, "i_owe", "send signed lease", None, when, first), False)
+        check("another promise in that message does not", extract.save_commitment(
+            conn, me_id, rahul, "i_owe", "pay the deposit", None, when, first), True)
+
         # ------------------------------------------------------- the reasoning loop
         text = reason.answer(cfg, conn, "what do I owe on the office lease?")
         check("the loop produced an answer", bool(text and text.strip()), True)

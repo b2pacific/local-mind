@@ -25,10 +25,16 @@ def _sync(cfg, conn):
     index.run(cfg, conn)
 
 
+def _extract(cfg, conn):
+    """Read what is new, then see whether any of it settles something still open."""
+    extract.run(cfg, conn)
+    extract.check_open(cfg, conn)
+
+
 PASSES = {
     "sync": _sync,
     "signals": lambda cfg, conn: ingest.gmail_signals(cfg, conn),
-    "extract": lambda cfg, conn: extract.run(cfg, conn),
+    "extract": _extract,
     "episodes": lambda cfg, conn: episodes.run(cfg, conn),
     "audiences": lambda cfg, conn: audiences.build(cfg, conn),
     "persona": lambda cfg, conn: persona.build(cfg, conn),

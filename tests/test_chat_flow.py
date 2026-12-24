@@ -21,8 +21,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from agent import act, attention, chat, cli, daemon, db, gate       # noqa: E402
-from agent import identity, index, ingest, llm                      # noqa: E402
+from agent import act, attention, chat, cli, daemon, db, extract    # noqa: E402
+from agent import gate, identity, index, ingest, llm                # noqa: E402
 from agent import reason, tools                                    # noqa: E402
 from agent import runtime                                          # noqa: E402
 from agent.config import Unavailable, load                                       # noqa: E402
@@ -172,6 +172,9 @@ def the_page(conn, root):
     from playwright.sync_api import sync_playwright
     session = chat.new_session(conn)
     chat.add_turn(conn, session, "user", "look it up")
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO commitments (description, suggested_quote) "
+                    "VALUES ('the lease scan', '<b>sent</b> it'), ('the other', NULL)")
     with sync_playwright() as p:
         browser = p.chromium.launch()
         try:
@@ -190,6 +193,20 @@ def the_page(conn, root):
             text = page.inner_text("#turns")
             check("a late answer appears, and only in its own conversation",
                   ("on Tuesday" in text, "another window" in text), (True, False))
+            row = page.locator(".owe", has_text="the lease scan")
+            check("a finished commitment is shown with its evidence, as text",
+                  ("<b>sent</b> it" in row.inner_text(), row.locator("b").count()),
+                  (True, 0))
+            row.locator("[data-said=done]").click()
+            page.wait_for_selector(".closed")
+            check("one click closes it", db.scalar(
+                conn, "SELECT status FROM commitments WHERE description = "
+                      "'the lease scan'"), "done")
+            page.click(".closed [data-said=open]")
+            page.wait_for_selector(".closed", state="detached")
+            check("and another takes that back", db.one(
+                conn, "SELECT status, closed_at FROM commitments WHERE description = "
+                      "'the lease scan'"), ("open", None))
             page.evaluate("poll()")
             page.wait_for_function("polling === null", timeout=9000)
             check("watching a pass ends when the pass does", True, True)
@@ -232,11 +249,16 @@ def starting_over(cfg, conn):
         return [db.scalar(conn, "SELECT count(*) FROM " + t)
                 for t in ("events", "chat_turns", "event_signals", "entities")]
 
+    extract.answer(conn, db.scalar(conn, "SELECT id FROM commitments WHERE "
+                                         "description = 'the lease scan'"), "dropped")
     before = counts()
     cli.cmd_reset(cfg, conn, args)
     check("reset --derived keeps what was seen and said", counts(), before)
     check("and the verdicts, but not the open queue",
           db.all_rows(conn, "SELECT status FROM escalations"), [("right",)])
+    check("and the commitments I closed, but no others", db.all_rows(
+        conn, "SELECT description, status FROM commitments"),
+        [("the lease scan", "dropped")])
     check("it forgets how far each layer had read", db.all_rows(
         conn, "SELECT key FROM sync_state WHERE key <> 'chat_times_fixed'"),
         [("gmail",)])
@@ -566,6 +588,12 @@ def main():
             check("only merge and reject are decisions", "accepted", "refused")
         except urllib.error.HTTPError as e:
             check("only merge and reject are decisions", e.code, 400)
+
+        try:
+            post(root + "/api/commitment", {"id": 999999, "said": "done"})
+            check("closing nothing is refused", "accepted", "refused")
+        except urllib.error.HTTPError as e:
+            check("closing nothing is refused", e.code, 400)
 
         # ------------------------------------------ overruling a clustered label
         who = db.scalar(conn, "SELECT id FROM entities WHERE NOT is_me LIMIT 1")
