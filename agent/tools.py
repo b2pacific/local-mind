@@ -8,6 +8,7 @@ A tool returns plain text — what the model sees as the observation. Anything t
 quotes an event calls `cite(event_id)` first and labels the quote with the number it
 gets back, so the final answer can point at real rows in the event log.
 """
+import json
 import textwrap
 from datetime import datetime, timedelta, timezone
 
@@ -209,17 +210,24 @@ def open_commitments(cfg, conn, args, cite):
                        tuple(params))
     if not rows:
         return "No open commitments recorded."
-    out = ["%d open commitment(s):" % len(rows)]
-    for _cid, direction, desc, due, who, src, quote, later in rows:
-        n = cite(src) if src else None
-        out.append("- %s | %s%s | %s%s"
-                   % ("I owe" if direction == "i_owe" else "owed to me",
-                      who or "unknown",
-                      " | due " + due.strftime("%Y-%m-%d") if due else "",
-                      desc, " [%d]" % n if n else ""))
-        if quote:
-            out.append('    maybe done already, not confirmed: "%s"%s'
-                       % (quote, " [%d]" % cite(later) if later else ""))
+    # Under two headings: side by side, a debt owed to them was read out as theirs.
+    me = cfg.get("my_name") or "they"
+    out = ["%d open commitment(s)." % len(rows)]
+    for way, heading in (("i_owe", "What %s still has to do for others:" % me),
+                         ("owed_to_me", "What others still have to do for %s:" % me)):
+        these = [r for r in rows if r[1] == way]
+        out.append("%s%s" % (heading, "" if these else " nothing"))
+        for _cid, _way, desc, due, who, src, quote, later in these:
+            n = cite(src) if src else None
+            does, gets = (me, who or "someone") if way == "i_owe" \
+                else (who or "someone", me)
+            out.append("- %s must do this for %s: %s%s%s"
+                       % (does, gets, desc,
+                          " (due %s)" % due.strftime("%Y-%m-%d") if due else "",
+                          " [%d]" % n if n else ""))
+            if quote:
+                out.append('    maybe done already, not confirmed: "%s"%s'
+                           % (quote, " [%d]" % cite(later) if later else ""))
     return _clip("\n".join(out))
 
 
@@ -395,15 +403,19 @@ TOOLS = {
         '{"excerpt": 3}'),
     "find_person": (
         find_person,
-        "Look up a person: their email handles, message volume and date span.",
+        "Who somebody is and how to reach them: their addresses and numbers, and how "
+        "much they write. For who is X.",
         '{"name": "rahul"}'),
     "recent_messages": (
         recent_messages,
-        "Plain reverse-chronological timeline, optionally with one person or a window.",
+        "The newest messages, whatever they are about: what came in, any new mail, or "
+        "what one person has written lately.",
         '{"person": "optional name", "days": 30, "limit": 15}'),
     "open_commitments": (
         open_commitments,
-        "List outstanding commitments (what I owe, what is owed to me).",
+        "The list of what they promised, agreed or still have to do for someone, and "
+        "what others owe or promised them. For what did I promise, what do I owe, who "
+        "owes me, my to-do list.",
         '{"person": "optional name"}'),
     "known_facts": (
         known_facts,
@@ -411,7 +423,7 @@ TOOLS = {
         '{"person": "rahul, or me"}'),
     "awaiting_reply": (
         awaiting_reply,
-        "Threads whose last message was not mine.",
+        "Conversations they have not replied to: who is waiting to hear back.",
         '{"limit": 10}'),
     "needs_me": (
         needs_me,
@@ -455,6 +467,29 @@ def run_tool(cfg, conn, name, args, cite):
     except Exception as e:                                  # noqa: BLE001
         # A tool error is an observation, not a crash: the model can try another way.
         return "%s failed: %s" % (name, e)
+
+
+def functions():
+    """The same tools, as functions a model can call by name.
+
+    Built from the argument help above, so there is one description of each tool.
+    """
+    out = []
+    for name in sorted(TOOLS):
+        _fn, what, example = TOOLS[name]
+        args = json.loads(example)
+        out.append({"type": "function", "function": {
+            "name": name, "description": what,
+            "parameters": {
+                "type": "object",
+                "properties": {k: {"type": "integer" if isinstance(v, int) else "string",
+                                   "description": "for example %s" % v
+                                   if isinstance(v, int) else v}
+                               for k, v in args.items()},
+                "required": [k for k, v in args.items()
+                             if k == "excerpt" or isinstance(v, str)
+                             and "optional" not in v]}}})
+    return out
 
 
 def catalogue():

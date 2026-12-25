@@ -28,19 +28,21 @@ SYSTEM = ("You are one person's assistant. You hold the memory of their own emai
           "plans, dates or amounts — you state only from what a tool returned. You "
           "never guess at it, never recall it, and never infer it from a name.")
 
-STEP_PROMPT = """{HISTORY}Question from {NAME}: {QUESTION}
+STEP_PROMPT = """{HISTORY}It is {NOW}. Question from {NAME}: {QUESTION}
 
-Tools you can call:
-{TOOLS}
-
-{TRANSCRIPT}
+{TOOLS}{TRANSCRIPT}
 Decide the single next step.
 
 First decide which world the question is about, because it picks the tool:
+- NEITHER of the two below — it asks for no information at all, or a capable stranger
+  could reply just as well: explaining how something is done, writing something new.
+  Nothing needs looking up, so call no tool: answer.
 - THEIR OWN life — what someone wrote, what they agreed, what arrived, who someone is,
   what they owe, and what is waiting on them. "What should I look at", "what needs me",
   "what is waiting", "anything today?" are all about their own queue, never the web.
-  Use search_archive and the tools beside it.
+  When a tool keeps exactly the list they ask about, use that one: promises and debts,
+  the newest messages, unanswered threads, who somebody is. Use search_archive to find
+  one particular thing that was said.
 - SOMETHING OUT IN THE WORLD — a price, a timetable, a flight, a train, a hotel, stock
   in a shop, a company's opening hours, what some website says, or filling a form in on
   one. None of that is in their mail however hard you search. Use browse.
@@ -65,11 +67,27 @@ available on it.
   anyway returns an unrelated message and an answer about it.
 - You have {LEFT} tool call(s) left.
 
-Reply with JSON only:
+{HOW}"""
+
+# Offered as functions, the tools are called by name. Asked instead for a JSON object
+# naming one, this model called the tool all the same, the name was lost on the way
+# back, and nearly every question ended in the one search that is the last resort.
+AS_FUNCTION = """Call the one function that is the next step."""
+
+AS_JSON = """Reply with JSON only:
 {"thought": "one sentence", "tool": "<tool name or answer>", "args": {...},
  "answer": "only when tool is answer"}"""
 
-FINAL_PROMPT = """{HISTORY}Question from {NAME}: {QUESTION}
+ANSWER = {"type": "function", "function": {
+    "name": "answer",
+    "description": "Stop looking and reply: enough was gathered, or nothing in the "
+                   "archive or on the web bears on this message.",
+    "parameters": {"type": "object",
+                   "properties": {"answer": {"type": "string",
+                                             "description": "the reply itself"}},
+                   "required": ["answer"]}}}
+
+FINAL_PROMPT = """{HISTORY}It is {NOW}. Question from {NAME}: {QUESTION}
 
 Everything gathered from the archive:
 
@@ -97,7 +115,7 @@ Rules:
 
 Answer:"""
 
-REPLY_PROMPT = """{HISTORY}They said: {QUESTION}
+REPLY_PROMPT = """{HISTORY}It is {NOW}. They said: {QUESTION}
 
 Answer it, the way a capable assistant would: directly, in as few sentences as it takes,
 no preamble.
@@ -190,6 +208,36 @@ def _transcript(steps):
     return "\n\n".join(out) + "\n"
 
 
+def _now(conn):
+    """Today, or nothing can be recent, late or tomorrow."""
+    return db.scalar(conn, "SELECT now()").strftime("%A %Y-%m-%d, %H:%M")
+
+
+def _same_call(tool, args):
+    """What a call asks for. How many rows, or how far back, is not a new question."""
+    return tool, json.dumps({k: str(v).strip().lower() for k, v in args.items()
+                             if k not in ("limit", "days") and v not in (None, "")},
+                            sort_keys=True)
+
+
+def _next_step(cfg, prompt, steps, question):
+    """{"tool", "args", "answer"} for the next step, or None."""
+    if llm.TOOLS_OK:
+        got = llm.decide(cfg, SYSTEM,
+                         prompt.replace("{TOOLS}", "").replace("{HOW}", AS_FUNCTION),
+                         tools.functions() + [ANSWER], num_ctx=int(cfg["ask_num_ctx"]))
+        if got:
+            tool = got.pop("action")
+            return {"tool": tool, "args": {} if tool == "answer" else got,
+                    "answer": str(got.get("answer") or "") if tool == "answer" else ""}
+    return llm.json_object(
+        cfg, prompt.replace("{HOW}", AS_JSON)
+                   .replace("{TOOLS}", "Tools you can call:\n%s\n\n" % tools.catalogue()),
+        STEP_SCHEMA, tag="step%d" % len(steps), system=SYSTEM,
+        num_ctx=int(cfg["ask_num_ctx"]),
+        mock=lambda s=tuple(steps): _mock_step(question, s))
+
+
 def _mock_step(question, steps):
     """backend=mock: one search, then answer. Drives the real loop, with no model."""
     if any(name == "search_archive" for name, _a, _o in steps):
@@ -221,7 +269,7 @@ def _history_block(history, limit, chars):
     return "Earlier in this conversation:\n" + "\n".join(out) + "\n\n"
 
 
-def _reply(cfg, name, question, history_block, fallback="", on_text=None):
+def _reply(cfg, now, question, history_block, fallback="", on_text=None):
     """Reply when nothing was gathered, without narrating that fact.
 
     The first version of this prompt opened by announcing that nothing had been looked
@@ -230,10 +278,9 @@ def _reply(cfg, name, question, history_block, fallback="", on_text=None):
     What works is to say what to do rather than what not to be, and to keep the person's
     name out of the prohibitions entirely.
     """
-    del name                        # deliberately not shown to this prompt
     text = llm.strip_think(llm.chat(
         cfg, SYSTEM,
-        REPLY_PROMPT.replace("{HISTORY}", history_block)
+        REPLY_PROMPT.replace("{HISTORY}", history_block).replace("{NOW}", now)
                     .replace("{QUESTION}", question),
         num_ctx=int(cfg["ask_num_ctx"]),
         mock=lambda: fallback or "mock reply", on_text=on_text))
@@ -249,6 +296,7 @@ def _solve(cfg, conn, question, entity_id=None, since=None, until=None,
     the browser, so neither has its own copy of the loop.
     """
     name = cfg.get("my_name") or "the user"
+    now = _now(conn)
     max_steps = int(max_steps if max_steps is not None else cfg["agent_max_steps"])
     history_block = _history_block(history, int(cfg["chat_history_turns"]),
                                    int(cfg["chat_history_chars"]))
@@ -281,7 +329,7 @@ def _solve(cfg, conn, question, entity_id=None, since=None, until=None,
     # before. When it is confident it would not, there is nothing to drive the loop
     # with, so the loop is not run at all. `None` means it has no opinion yet.
     if search is False and not heard and not (entity_id or since or until):
-        return _reply(cfg, name, question, history_block, on_text=on_text), [], cites
+        return _reply(cfg, now, question, history_block, on_text=on_text), [], cites
 
     # A pre-filter from the caller is an instruction, not a suggestion: seed the
     # transcript with that narrowed search so the model starts from inside the window.
@@ -303,15 +351,13 @@ def _solve(cfg, conn, question, entity_id=None, since=None, until=None,
 
     while len(steps) < max_steps:
         prompt = (STEP_PROMPT
+                  .replace("{NOW}", now)
                   .replace("{HISTORY}", history_block)
                   .replace("{NAME}", name)
                   .replace("{QUESTION}", question)
-                  .replace("{TOOLS}", tools.catalogue())
                   .replace("{TRANSCRIPT}", _transcript(steps))
                   .replace("{LEFT}", str(max_steps - len(steps))))
-        step = llm.json_object(cfg, prompt, STEP_SCHEMA, tag="step%d" % len(steps),
-                               system=SYSTEM, num_ctx=int(cfg["ask_num_ctx"]),
-                               mock=lambda s=tuple(steps): _mock_step(question, s))
+        step = _next_step(cfg, prompt, steps, question)
         if not step:
             if not steps:
                 steps = _fallback(cfg, conn, question, cites)
@@ -327,7 +373,7 @@ def _solve(cfg, conn, question, entity_id=None, since=None, until=None,
                 # a greeting come back as a report about an unrelated email. The reply
                 # prompt forbids claiming anything about the archive, so the worst case
                 # is an unhelpful reply rather than an invented one.
-                return _reply(cfg, name, question, history_block, direct,
+                return _reply(cfg, now, question, history_block, direct,
                               on_text), [], cites
             # No answer text and nothing gathered: the loop did not work. A single
             # search is a better last resort than silence.
@@ -335,6 +381,11 @@ def _solve(cfg, conn, question, entity_id=None, since=None, until=None,
                 steps = _fallback(cfg, conn, question, cites)
             break
         args = step.get("args") or {}
+        # Asked again word for word, a tool says the same thing again, and each round is
+        # ten seconds of someone waiting. It has what it is going to get.
+        if tool != "browse" and _same_call(tool, args) in [
+                _same_call(done, before) for done, before, _o in steps]:
+            break
         # One browser task per answer. A browse call is minutes of real work in a real
         # window, and the loop cannot tell a task that failed from one worth retrying:
         # in the run that settled this it called browse four times with four rewordings
@@ -376,6 +427,7 @@ def _solve(cfg, conn, question, entity_id=None, since=None, until=None,
     text = llm.strip_think(llm.chat(
         cfg, SYSTEM,
         FINAL_PROMPT.replace("{HISTORY}", history_block)
+                    .replace("{NOW}", now)
                     .replace("{NAME}", name)
                     .replace("{QUESTION}", question)
                     .replace("{TRANSCRIPT}", _transcript(steps)),
