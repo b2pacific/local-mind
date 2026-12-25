@@ -52,6 +52,32 @@
   }
   .steps{font-size:12.5px; color:var(--muted); margin:4px 0 8px;
          font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+  .cite{font:inherit; padding:0 1px; border:0; background:none; color:var(--accent);
+        cursor:pointer}
+  .cite:hover{text-decoration:underline}
+  button.src{width:100%; text-align:left; border:0; background:none}
+  button.src:hover span{color:var(--ink)}
+  dialog{
+    background:var(--panel); color:var(--ink); border:1px solid var(--line);
+    border-radius:var(--radius); padding:16px; width:min(640px, 92vw); max-height:80vh;
+    overflow-y:auto;
+  }
+  dialog::backdrop{background:rgba(0,0,0,.35)}
+  dialog header{padding:0 0 10px; margin-bottom:10px}
+  dialog h3{margin:0; font-size:15px; flex:1; overflow-wrap:anywhere}
+  .said{padding:8px 10px; border-left:3px solid transparent}
+  .said.cited{border-color:var(--accent); background:var(--mine)}
+  .said .meta{font-size:12px; color:var(--muted)}
+  .said .text{white-space:pre-wrap; overflow-wrap:anywhere}
+  dialog input{
+    font:inherit; width:100%; padding:7px 10px; border:1px solid var(--line);
+    background:var(--bg); color:var(--ink); border-radius:7px; margin-bottom:8px;
+  }
+  .conv{display:flex; gap:8px; align-items:baseline; padding:5px 0;
+        border-bottom:1px solid var(--line)}
+  .conv .open{flex:1; text-align:left; border:0; background:none; min-width:0;
+              overflow-wrap:anywhere}
+  .conv .when{font-size:12px; color:var(--muted); flex:none}
   .sources{margin-top:10px; border-top:1px solid var(--line); padding-top:8px}
   .src{font-size:12.5px; color:var(--muted); display:flex; gap:7px; padding:2px 0}
   .src b{color:var(--accent); font-weight:600; flex:none}
@@ -153,6 +179,7 @@
   <span class="stat" id="sched"></span>
   <span class="spacer"></span>
   <select id="past" title="Go back to an earlier conversation"></select>
+  <button id="manage" title="Search, rename or delete conversations">all…</button>
   <button id="fresh" title="Start a new conversation">new conversation</button>
 </header>
 
@@ -177,6 +204,17 @@
     <div id="groups"></div>
   </aside>
 </main>
+
+<dialog id="original">
+  <header><h3></h3><button data-close>close</button></header>
+  <div class="list"></div>
+</dialog>
+<dialog id="convs">
+  <header><h3>Conversations</h3><button data-close>close</button></header>
+  <input id="words" type="search" placeholder="Search what was said…">
+  <div class="note"></div>
+  <div class="list"></div>
+</dialog>
 
 <form id="composer">
   <div class="inner">
@@ -204,6 +242,13 @@ function render(turnsData){
   if (atEnd) thread.scrollTop = thread.scrollHeight;
 }
 
+// [1] and [1, 2] become ways to read what they cite, when there is such a source.
+function cited(text, sources){
+  const by = new Map((sources || []).map(s => [String(s.n), s.event_id]));
+  return esc(text).replace(/\[\d+(?:\s*,\s*\d+)*\]/g, all => all.replace(/\d+/g, n =>
+    by.has(n) ? `<button class="cite" data-event="${by.get(n)}">${n}</button>` : n));
+}
+
 function bubble(t){
   const el = document.createElement("div");
   el.className = "msg " + (t.role === "user" ? "user" : "agent");
@@ -216,7 +261,7 @@ function bubble(t){
     `<div class="who">${t.role === "user" ? "you" : "agent"}${
        t.at ? " · " + esc(t.at) : ""}</div>` +
     (steps ? `<div class="steps">${esc(steps)}</div>` : "") +
-    `<div class="body">${esc(t.text)}</div>` +
+    `<div class="body">${cited(t.text, t.sources)}</div>` +
     (finished.length ? `<div class="finish" data-ids="${finished.join(" ")}"></div>` : "") +
     // Only on an answer that searched: whether the search was worth making is the one
     // thing the agent cannot work out for itself, so it is worth one click.
@@ -230,9 +275,9 @@ function bubble(t){
       : "") +
     ((t.sources || []).length
       ? `<div class="sources">` + t.sources.map(s =>
-          `<div class="src"><b>[${s.n}]</b><span>${esc(s.ts)} · ${
+          `<button class="src" data-event="${s.event_id}"><b>[${s.n}]</b><span>${esc(s.ts)} · ${
             esc(s.sender || s.source)}${s.subject ? " · " + esc(s.subject) : ""
-          }</span></div>`).join("") + `</div>`
+          }</span></button>`).join("") + `</div>`
       : "");
   return el;
 }
@@ -502,15 +547,87 @@ function drawSessions(list){
 
 function setBusy(on){
   busy = on;
-  for (const id of ["#send", "#past", "#fresh"]) $(id).disabled = on;
+  for (const id of ["#send", "#past", "#fresh", "#manage"]) $(id).disabled = on;
 }
+
+for (const d of document.querySelectorAll("dialog"))
+  d.addEventListener("click", ev => {
+    if (ev.target === d || ev.target.closest("[data-close]")) d.close();
+  });
+
+turns.addEventListener("click", async ev => {
+  const btn = ev.target.closest("button[data-event]");
+  if (!btn) return;
+  const box = $("#original"), list = box.querySelector(".list");
+  let m;
+  try { m = await api("/api/message?id=" + btn.dataset.event); }
+  catch (e) { m = {title: e.message, messages: []}; }
+  box.querySelector("h3").textContent = m.title;
+  list.innerHTML = m.messages.map(x => `
+    <div class="said${x.cited && m.messages.length > 1 ? " cited" : ""}">
+      <div class="meta">${esc(x.who)} · ${esc(x.at)}</div>
+      <div class="text">${esc(x.text)}</div></div>`).join("");
+  if (!box.open) box.showModal();
+  const at = list.querySelector(".cited");
+  box.scrollTop = 0;
+  if (at) at.scrollIntoView({block:"center"});
+});
+
+let asking = 0;
+async function listConvs(){
+  const mine = ++asking;
+  const r = await api("/api/sessions?words=" + encodeURIComponent($("#words").value));
+  if (mine !== asking) return;                    // a later search was typed meanwhile
+  $("#convs .list").innerHTML = r.sessions.map(s => `
+    <div class="conv" data-id="${s.id}">
+      <button class="open">${esc(s.title)}</button><span class="when">${esc(s.at)}</span>
+      <button data-do="rename">rename</button><button data-do="forget">delete</button>
+    </div>`).join("") || `<div class="empty">Nothing found.</div>`;
+}
+const convError = e => { $("#convs .note").textContent = e ? e.message : ""; };
+
+$("#manage").addEventListener("click", () => {
+  $("#words").value = ""; convError();
+  $("#convs").showModal();
+  listConvs().catch(convError);
+});
+$("#words").addEventListener("input", () => listConvs().catch(convError));
+
+async function openConv(id){
+  session = id; shown = id === null ? null : -1; listed = "";
+  await refresh();
+  thread.scrollTop = thread.scrollHeight;
+}
+
+$("#convs .list").addEventListener("click", async ev => {
+  const btn = ev.target.closest("button"), row = ev.target.closest(".conv");
+  if (!btn || !row || busy) return;
+  const id = Number(row.dataset.id), title = row.querySelector(".open").textContent;
+  convError();
+  try {
+    if (btn.dataset.do === "rename"){
+      const name = prompt("Call this conversation:", title);
+      if (name === null) return;
+      await api("/api/rename", {id, title:name});
+    } else if (btn.dataset.do === "forget"){
+      if (!confirm(`Delete “${title}”? This cannot be undone. Your mail and messages ` +
+                   `are not affected.`)) return;
+      await api("/api/forget", {id});
+      if (id === session) await openConv(null);
+    } else {
+      $("#convs").close();
+      return await openConv(id);
+    }
+    listed = "";
+    await Promise.all([listConvs(), refresh()]);
+  } catch (e) { convError(e); }
+});
 
 $("#past").addEventListener("change", async ev => {
   if (!ev.target.value || busy) return;
-  session = Number(ev.target.value); shown = -1; listed = "";
   ev.target.blur();
-  try { await refresh(); } catch (e) { $("#stat").textContent = e.message; }
-  thread.scrollTop = thread.scrollHeight;
+  try { await openConv(Number(ev.target.value)); }
+  catch (e) { $("#stat").textContent = e.message; }
 });
 
 async function refresh(){

@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse, urlsplit
 
-from . import act, daemon, db, extract, gate, identity, reason, remind
+from . import act, daemon, db, extract, gate, identity, index, reason, remind
 from .config import Unavailable, die, log
 
 PAGE = Path(__file__).with_name("chat.html")
@@ -59,15 +59,79 @@ def history(conn, session_id, limit=200):
         (session_id, limit))[::-1]
 
 
-def sessions(conn, limit=200):
-    """Conversations with something in them, the latest first."""
+def sessions(conn, limit=200, words=""):
+    """Conversations with something in them, the latest first. `words` narrows them to
+    the ones where that was said, by either of us, or that are called that."""
     return [{"id": sid, "title": " ".join((title or "").split()) or "(untitled)",
              "at": at.strftime("%d %b %Y")}
             for sid, title, at in db.all_rows(
                 conn, "SELECT s.id, s.title, s.updated_at FROM chat_sessions s "
                       "WHERE EXISTS (SELECT 1 FROM chat_turns t "
-                      "              WHERE t.session_id = s.id) "
-                      "ORDER BY s.updated_at DESC, s.id DESC LIMIT %s", (limit,))]
+                      "              WHERE t.session_id = s.id "
+                      "                AND strpos(lower(coalesce(s.title, '') || ' ' "
+                      "                           || t.text), lower(%s)) > 0) "
+                      "ORDER BY s.updated_at DESC, s.id DESC LIMIT %s",
+                (" ".join(words.split()), limit))]
+
+
+def rename(conn, session_id, title):
+    title = " ".join(str(title or "").split())[:80]
+    if not title:
+        return None
+    return db.scalar(conn, "UPDATE chat_sessions SET title = %s WHERE id = %s "
+                           "RETURNING title", (title, session_id))
+
+
+def forget(conn, session_id):
+    """Delete a conversation, and what was kept of it elsewhere. None if there is none.
+
+    The questions are also in the action log, and a browser task holds its own words.
+    What the archive holds is not touched.
+    """
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute("SELECT id FROM chat_sessions WHERE id = %s FOR UPDATE", (session_id,))
+        if not cur.fetchone():
+            return None
+        cur.execute("SELECT count(*) FROM act_tasks WHERE session_id = %s "
+                    "AND status IN ('running', 'waiting')", (session_id,))
+        if cur.fetchone()[0]:
+            raise ValueError("a browser task from this conversation is still going; "
+                             "stop it first")
+        cur.execute("DELETE FROM agent_actions a WHERE kind = 'answer' "
+                    "AND EXISTS (SELECT 1 FROM chat_turns t WHERE t.session_id = %s "
+                    "            AND t.role = 'user' AND t.text = a.question) "
+                    "AND NOT EXISTS (SELECT 1 FROM chat_turns t WHERE t.session_id <> %s "
+                    "                AND t.role = 'user' AND t.text = a.question)",
+                    (session_id, session_id))
+        cur.execute("DELETE FROM act_tasks WHERE session_id = %s", (session_id,))
+        cur.execute("DELETE FROM chat_sessions WHERE id = %s", (session_id,))
+    return session_id
+
+
+def message(cfg, conn, event_id, around=6):
+    """What a citation points at, as it was written. A chat comes with what surrounds it,
+    because one line of a conversation says very little."""
+    row = db.one(conn, "SELECT source, thread_id, subject, ts FROM events WHERE id = %s",
+                 (event_id,))
+    if not row:
+        return None
+    source, thread, subject, ts = row
+    cols = "SELECT id, ts, sender, from_me, text FROM events WHERE "
+    if source in index.CHATS and thread:
+        same = "source = %s AND thread_id = %s AND (ts, id) "
+        rows = db.all_rows(conn, cols + same + "< (%s, %s) ORDER BY ts DESC, id DESC "
+                                               "LIMIT %s",
+                           (source, thread, ts, event_id, around))[::-1]
+        rows += db.all_rows(conn, cols + same + ">= (%s, %s) ORDER BY ts, id LIMIT %s",
+                            (source, thread, ts, event_id, 2 * around))
+    else:
+        rows = db.all_rows(conn, cols + "id = %s", (event_id,))
+    return {"title": subject or thread or "(no subject)", "source": source,
+            "messages": [{"cited": eid == event_id, "text": text or "",
+                          "at": when.strftime("%a %d %b %Y %H:%M"),
+                          "who": (cfg.get("my_name") or "me") if mine
+                          else (sender or "unknown")}
+                         for eid, when, sender, mine, text in rows]}
 
 
 def last_turn(conn, session_id):
@@ -514,7 +578,8 @@ def handler(cfg, passes, agent=None):
             if self._refused():
                 return None
             path = urlparse(self.path).path
-            wanted = parse_qs(urlparse(self.path).query).get("session", [""])[0]
+            query = parse_qs(urlparse(self.path).query)
+            wanted = query.get("session", [""])[0]
             if path in ("/", "/index.html"):
                 if not PAGE.exists():
                     return self._send({"error": "chat.html is missing"}, 500)
@@ -548,6 +613,15 @@ def handler(cfg, passes, agent=None):
                                        "reviews": reviews(conn),
                                        "act": act.state(conn),
                                        "overview": overview(cfg, conn)})
+                if path == "/api/sessions":
+                    return self._send({"sessions": sessions(
+                        conn, words=query.get("words", [""])[0])})
+                if path == "/api/message":
+                    wanted = query.get("id", [""])[0]
+                    found = message(cfg, conn, int(wanted)) if wanted.isdigit() else None
+                    return self._send(found or {"error": "that message is not in the "
+                                                         "archive any more"},
+                                      200 if found else 404)
                 return self._send({"error": "not found"}, 404)
             finally:
                 conn.close()
@@ -631,6 +705,19 @@ def handler(cfg, passes, agent=None):
                     return self._send({"act": act.state(conn)})
                 if path == "/api/session":
                     return self._send({"session": new_session(conn)})
+                if path == "/api/rename":
+                    title = rename(conn, int(data.get("id") or 0), data.get("title"))
+                    if title is None:
+                        return self._send({"error": "a conversation needs a name"}, 400)
+                    return self._send({"title": title})
+                if path == "/api/forget":
+                    try:
+                        gone = forget(conn, int(data.get("id") or 0))
+                    except ValueError as e:
+                        return self._send({"error": str(e)}, 409)
+                    if gone is None:
+                        return self._send({"error": "no such conversation"}, 400)
+                    return self._send({"forgotten": gone})
                 return self._send({"error": "not found"}, 404)
             finally:
                 conn.close()
