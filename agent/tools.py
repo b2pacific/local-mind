@@ -11,7 +11,7 @@ gets back, so the final answer can point at real rows in the event log.
 import textwrap
 from datetime import datetime, timedelta, timezone
 
-from . import db, retrieve
+from . import db, index, retrieve
 from .config import Unavailable
 
 MAX_CHARS = 4000            # one observation's budget, so a tool cannot flood the ctx
@@ -41,7 +41,7 @@ def _clip(text):
 
 
 def search_archive(cfg, conn, args, cite):
-    """Hybrid search over every indexed message."""
+    """Hybrid search over every indexed message, and the summaries written of them."""
     query = (args.get("query") or "").strip()
     if not query:
         return "search_archive needs a query."
@@ -51,22 +51,36 @@ def search_archive(cfg, conn, args, cite):
         if not match:
             return "No person matches %r. Try find_person first." % args["person"]
         entity_id, who = match[0], match[1]
-    hits = retrieve.retrieve(cfg, conn, query, entity_id,
-                             _date(args.get("since")),
-                             _date(args.get("until"), end=True),
+    since, until = _date(args.get("since")), _date(args.get("until"), end=True)
+    vec = retrieve.embed_query(cfg, query)
+    hits = retrieve.retrieve(cfg, conn, query, entity_id, since, until,
                              top_k=int(cfg["agent_tool_top_k"]),
-                             out=args.get("_out"))
-    if not hits:
+                             out=args.get("_out"), vec=vec)
+    told = retrieve.summaries(conn, query, vec, entity_id, since, until,
+                              top_k=int(cfg["agent_tool_summaries"]))
+    if not hits and not told:
         return "No indexed message matches %r%s." % (query,
                                                      " for " + who if who else "")
-    lines = ["%d excerpt(s) for %r%s:" % (len(hits), query, " from " + who if who else "")]
-    for _cid, event_id, text, ts, sender, subject, source, _thread in hits:
+    lines = ["%d excerpt(s) for %r%s:" % (len(hits), query, " with " + who if who else "")]
+    for _cid, event_id, text, ts, sender, subject, source, thread in hits:
         n = cite(event_id)
-        head = "[%d] %s | %s | from %s%s" % (
-            n, ts.strftime("%Y-%m-%d"), source, sender or "unknown",
+        # A chat excerpt is several people talking, and says who inside.
+        by = "chat with %s" % thread if source in index.CHATS \
+            else "from %s" % (sender or "unknown")
+        head = "[%d] %s | %s | %s%s" % (
+            n, ts.strftime("%Y-%m-%d"), source, by,
             " | subject: " + subject if subject else "")
         body = textwrap.shorten(" ".join(text.split()), 700, placeholder=" ...")
         lines.append(head + "\n" + body)
+    # First, because the budget is cut from the end and these are the short ones.
+    for kind, start, end, summary, last in reversed(told):
+        first, final = start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+        lines.insert(1, "[%s] summary of a %s, %s%s (written by the agent, not a quote)\n%s"
+                     % (cite(last) if last else "-",
+                        "conversation" if kind == "thread" else "day", first,
+                        " to " + final if final != first else "",
+                        textwrap.shorten(" ".join(summary.split()), 500,
+                                         placeholder=" ...")))
     return _clip("\n\n".join(lines))
 
 
@@ -86,10 +100,19 @@ def read_thread(cfg, conn, args, cite):
         rows = db.all_rows(conn, "SELECT id, ts, sender, from_me, text FROM events "
                                  "WHERE id = %s", (event_id,))
     else:
+        # Around the excerpt: a chat is one thread for ever, and its first forty
+        # messages are from years ago.
         rows = db.all_rows(
-            conn, "SELECT id, ts, sender, from_me, text FROM events "
-                  "WHERE source = %s AND thread_id = %s ORDER BY ts LIMIT 40",
-            (source, thread_id))
+            conn,
+            "WITH at AS (SELECT ts, id FROM events WHERE id = %(id)s), "
+            "t AS (SELECT id, ts, sender, from_me, text FROM events "
+            "      WHERE source = %(source)s AND thread_id = %(thread)s) "
+            "SELECT * FROM ("
+            "  (SELECT * FROM t WHERE (ts, id) < (SELECT ts, id FROM at) "
+            "   ORDER BY ts DESC, id DESC LIMIT 15) UNION ALL "
+            "  (SELECT * FROM t WHERE (ts, id) >= (SELECT ts, id FROM at) "
+            "   ORDER BY ts, id LIMIT 25)) w ORDER BY ts, id",
+            {"id": event_id, "source": source, "thread": thread_id})
     out = ["thread %r (%s), %d message(s):" % (subject or thread_id, source, len(rows))]
     for eid, ts, sender, from_me, text in rows:
         n = cite(eid)
@@ -360,7 +383,8 @@ TOOLS = {
     "search_archive": (
         search_archive,
         "Search every indexed email and message by meaning and keyword. The main tool "
-        "for anything in their own past. It holds only their mail and chats, so it "
+        "for anything in their own past. It holds their mail, their chats and summaries "
+        "of both, so it "
         "cannot tell you a price, a timetable or what a website says today.",
         '{"query": "text to search for", "person": "optional name", '
         '"since": "YYYY-MM-DD optional", "until": "YYYY-MM-DD optional"}'),

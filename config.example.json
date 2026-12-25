@@ -19,7 +19,8 @@
     "you@example.com"
   ],
   "index_sources": [
-    "gmail"
+    "gmail",
+    "whatsapp"
   ],
   "index_kinds": [
     "human",
@@ -41,6 +42,7 @@
   "date_order": "auto",
   "agent_max_steps": 4,
   "agent_tool_top_k": 8,
+  "agent_tool_summaries": 2,
   "extract_limit": 60,
   "extract_min_chars": 120,
   "episode_limit": 20,

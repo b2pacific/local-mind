@@ -1,6 +1,8 @@
 """Hybrid retrieval over the search index: vector + keyword, fused with RRF."""
 import textwrap
 
+import psycopg
+
 from . import db, llm
 
 RRF_K = 60          # reciprocal-rank-fusion damping; 60 is the usual default
@@ -62,8 +64,50 @@ def one_entity(conn, name):
     return (rows[0][0], rows[0][1]) if rows else None
 
 
+def embed_query(cfg, question):
+    return db.vec_literal(llm.embed(cfg, [question])[0])
+
+
+def summaries(conn, question, vec, entity_id=None, since=None, until=None, top_k=2):
+    """Thread and day summaries, ranked the way messages are.
+
+    Each comes with the last message it covers, because a summary is the agent's own
+    wording and a citation has to land on something somebody wrote.
+    """
+    params = {"vec": vec, "q": question, "k": 20, "top": top_k}
+    where = ""
+    if entity_id:
+        where += (" AND EXISTS (SELECT 1 FROM episode_events x JOIN event_entities ee "
+                  "ON ee.event_id = x.event_id WHERE x.episode_id = p.id "
+                  "AND ee.entity_id = %(entity)s)")
+        params["entity"] = entity_id
+    if since:
+        where += " AND p.period_end >= %(since)s"
+        params["since"] = since
+    if until:
+        where += " AND p.period_start <= %(until)s"
+        params["until"] = until
+    return db.all_rows(
+        conn,
+        "WITH near AS (SELECT p.id, row_number() OVER (ORDER BY p.embedding <=> "
+        "    %(vec)s::vector) AS r FROM episodes p WHERE p.embedding IS NOT NULL" + where
+        + " ORDER BY r LIMIT %(k)s), "
+        "word AS (SELECT p.id, row_number() OVER (ORDER BY ts_rank_cd(p.fts, "
+        "    websearch_to_tsquery('english', %(q)s)) DESC) AS r FROM episodes p "
+        "  WHERE p.fts @@ websearch_to_tsquery('english', %(q)s)" + where
+        + " ORDER BY r LIMIT %(k)s) "
+        "SELECT p.kind, p.period_start, p.period_end, p.summary, "
+        "  (SELECT ev.id FROM episode_events x JOIN events ev ON ev.id = x.event_id "
+        "   WHERE x.episode_id = p.id ORDER BY ev.ts DESC, ev.id DESC LIMIT 1) "
+        "FROM episodes p LEFT JOIN near ON near.id = p.id LEFT JOIN word ON word.id = p.id "
+        "WHERE near.id IS NOT NULL OR word.id IS NOT NULL "
+        "ORDER BY coalesce(1.0 / (%(rrf)s + near.r), 0) "
+        "       + coalesce(1.0 / (%(rrf)s + word.r), 0) DESC, p.id LIMIT %(top)s",
+        dict(params, rrf=RRF_K))
+
+
 def retrieve(cfg, conn, question, entity_id=None, since=None, until=None, top_k=None,
-             out=None):
+             out=None, vec=None):
     """Both arms in parallel, filtered before ranking, fused with RRF.
 
     `out`, when given, collects what the caller cannot see from the rows: the cosine
@@ -75,7 +119,7 @@ def retrieve(cfg, conn, question, entity_id=None, since=None, until=None, top_k=
     cand = int(cfg["ask_candidates"])
     top_k = int(top_k or cfg["ask_top_k"])
 
-    vec_params = {"vec": db.vec_literal(llm.embed(cfg, [question])[0]), "k": cand}
+    vec_params = {"vec": vec or embed_query(cfg, question), "k": cand}
     vec_sql = VEC_SQL.replace("{FILTERS}", _filters(entity_id, since, until, vec_params))
     fts_params = {"q": question, "k": cand}
     fts_sql = FTS_SQL.replace("{FILTERS}", _filters(entity_id, since, until, fts_params))
@@ -84,6 +128,12 @@ def retrieve(cfg, conn, question, entity_id=None, since=None, until=None, top_k=
     # the candidate list is widened first.
     with conn.cursor() as cur:
         cur.execute("SET hnsw.ef_search = %s" % int(cfg["hnsw_ef_search"]))
+        try:
+            # And kept going until enough survive the filter: someone I write to twice a
+            # year is in none of the nearest hundred.
+            cur.execute("SET hnsw.iterative_scan = strict_order")
+        except psycopg.Error:
+            pass                            # pgvector before 0.8 has no such thing
 
     vec_rows = db.all_rows(conn, vec_sql, vec_params)
     if out is not None:

@@ -714,12 +714,16 @@ whenever you like: a file is matched to a chat by the messages in it, so `Rahul 
 joins `Rahul` if it is the same conversation and stays apart if it is another Rahul. Media, deleted
 messages, system notices and link-only messages are dropped.
 
-Chat is **not** indexed for search by default (`index_sources` is `["gmail"]`): one chat
-message is too short to be a useful chunk, so you get hits like `"ok"` that crowd out
-real passages. Chat still reaches memory through the day episodes, the extract pass and
-[the persona](#the-persona), which is where it is worth something.
+One chat message is too short to be a useful chunk: you get hits like `"ok"` that crowd out
+real passages. So chat is indexed as **stretches of conversation**, cut where it went quiet
+for `segment_gap_hours` or reached `chunk_chars`, with who said what inside. Take `whatsapp`
+out of `index_sources` to leave chat out of search; it still reaches memory through the day
+episodes, the extract pass and [the persona](#the-persona).
 
 ### What gets indexed
+
+The thread and day summaries from the `episodes` pass are searchable too. They are marked as
+the agent's own words, and cite the last message they cover.
 
 Every message lands in the event log, but only events matching `index_sources` **and**
 `index_kinds` reach the search index. Mail is classified on ingest:
@@ -768,10 +772,11 @@ you leave out uses the default. Start from the template: `cp config.example.json
 | `my_name` / `my_emails` / `my_sender_names` | | who you are; `gmail-auth` fills `my_emails` |
 | `timezone` | `""` | `""` means this machine's; or a name such as `Asia/Kolkata`. Decides what hour a message arrived and where a day ends |
 | `gmail_query` / `gmail_since` | `""` | any Gmail search string; `--days N` overrides |
-| `index_sources` / `index_kinds` | `["gmail"]` / `["human","transactional"]` | |
+| `index_sources` / `index_kinds` | `["gmail","whatsapp"]` / `["human","transactional"]` | |
 | `chunk_chars` / `chunk_overlap` | `1200` / `150` | characters, not tokens |
 | `ask_candidates` / `ask_top_k` | `40` / `12` | per-arm candidates, then chunks shown |
 | `agent_max_steps` / `agent_tool_top_k` | `4` / `8` | tool calls per answer, excerpts per search |
+| `agent_tool_summaries` | `2` | thread and day summaries returned beside those excerpts |
 | `chat_host` / `chat_port` | `127.0.0.1` / `8765` | loopback only; anything else needs `--expose` |
 | `chat_history_turns` / `chat_history_chars` | `8` / `500` | earlier turns shown to the loop, and how much of each |
 | `chat_open_browser` | `true` | open a window when the chat starts |
@@ -874,6 +879,7 @@ python tests/test_attention_flow.py # learned importance over mail and chat, and
 python tests/test_audiences_flow.py # clustering who people are to you, with no vocabulary
 python tests/test_chat_flow.py    # the real chat server over HTTP, and its fences
 python tests/test_gate_flow.py    # learning when a message needs the archive at all
+python tests/test_search_flow.py  # chats as conversation, summaries, and filtered search
 python tests/test_act_flow.py     # a browser task, its approval gate, and the fence
 ```
 

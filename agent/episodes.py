@@ -80,7 +80,8 @@ def _upsert(conn, kind, thread_id, start, end, summary, event_ids):
         if row:
             episode_id = row[0]
             cur.execute("UPDATE episodes SET summary = %s, period_start = %s, "
-                        "period_end = %s, created_at = now() WHERE id = %s",
+                        "period_end = %s, created_at = now(), embedding = NULL "
+                        "WHERE id = %s",
                         (summary, start, end, episode_id))
         else:
             cur.execute("INSERT INTO episodes (kind, period_start, period_end, "
