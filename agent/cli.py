@@ -102,14 +102,14 @@ ALL_TABLES = [
     "escalations", "attention_features", "attention_weights", "attention_profile",
     "event_signals",
     "facts", "commitments", "identity_review", "event_entities", "identifiers",
-    "entities", "agent_actions", "act_tasks", "sync_state", "events",
+    "entities", "agent_actions", "act_tasks", "reminders", "sync_state", "events",
 ]
 # What `--derived` keeps: what was observed (the event log, and what I did with each
 # message, some of which Gmail reports only once), who people are, and everything I said
 # myself. The rest is rebuildable from those.
 KEEP_ON_DERIVED = {"events", "event_signals", "entities", "identifiers",
                    "event_entities", "identity_review", "chat_sessions", "chat_turns",
-                   "act_tasks", "agent_actions", "sync_state"}
+                   "act_tasks", "agent_actions", "reminders", "sync_state"}
 # How far each source has been read is not derived. Every other key says how far a
 # layer got through events it is about to be given again.
 KEEP_STATE = ["gmail", "gmail_signals", "chat_times_fixed"]

@@ -156,6 +156,11 @@ DEFAULTS = {
     "act_search_url": "https://duckduckgo.com/?q=",
     "act_approval_timeout_s": 900,   # how long a task waits on you before giving up
     "act_poll_s": 1.0,           # how often a waiting task checks for your answer
+    # reminders. A banner can show on a locked screen, so it can be turned off; what
+    # fell due is on the chat page either way.
+    "remind_notify": True,
+    "remind_commitments": True,  # also say when an open commitment falls due
+    "remind_hour": 9,            # when a day is named but no time
     # derived layers
     "extract_limit": 60,        # events per extract pass
     "extract_min_chars": 120,   # shorter events carry no extractable facts

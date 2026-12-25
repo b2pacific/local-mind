@@ -11,6 +11,8 @@ Threads, and why each is where it is:
               the reason `daemon.loop` had to stop installing its own.
   scheduler   `daemon.loop`, on its own database connection, because a pass can run for
               minutes and must not share a connection with a request.
+  reminders   `remind.loop`, apart from the scheduler for the same reason: something due
+              at ten should not wait for a pass to end.
   passes      one at a time, started from the page, on a connection of their own.
 
 Each thread opens its own connection: psycopg connections are not safe to share, and a
@@ -20,7 +22,7 @@ import signal
 import threading
 from http.server import ThreadingHTTPServer
 
-from . import act, chat, daemon, db
+from . import act, chat, daemon, db, remind
 from .config import die, log
 
 
@@ -32,6 +34,7 @@ class Agent:
         self.stop = threading.Event()
         self.passes = chat.Passes(cfg)
         self.scheduler = None
+        self.reminders = None
         self.httpd = None
 
     # ---------------------------------------------------------------- scheduler
@@ -46,6 +49,11 @@ class Agent:
 
         self.scheduler = threading.Thread(target=run, name="scheduler", daemon=True)
         self.scheduler.start()
+
+    def start_reminders(self):
+        self.reminders = threading.Thread(target=remind.loop, args=(self.cfg, self.stop),
+                                          name="reminders", daemon=True)
+        self.reminders.start()
 
     def scheduler_state(self):
         return {
@@ -111,6 +119,7 @@ def start(cfg, host=None, port=None, expose=False, scheduler=True, open_browser=
         agent.start_scheduler(only)
     else:
         log(cfg, "scheduler off; nothing will update itself")
+    agent.start_reminders()
     print("\nagent running")
     print("  chat       %s" % url)
     print("  scheduler  %s" % ("on" if scheduler else "off"))
@@ -130,6 +139,8 @@ def start(cfg, host=None, port=None, expose=False, scheduler=True, open_browser=
     finally:
         agent.stop.set()
         agent.httpd.server_close()
+        if agent.reminders:
+            agent.reminders.join(timeout=12)
         if agent.scheduler:
             # It may be mid-pass; a pass is checkpointed, so waiting briefly is enough.
             agent.scheduler.join(timeout=float(cfg["agent_stop_grace_s"]))
