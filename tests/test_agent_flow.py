@@ -228,7 +228,7 @@ def main():
         llm.json_object = lambda *_a, **_k: plan.pop(0)
         tools.run_tool = spy
         try:
-            told = reason.converse(cfg, conn, "q", max_steps=4)
+            told = reason.converse(cfg, conn, "q?", max_steps=4)
         finally:
             llm.json_object, tools.run_tool = real, real_run
         second = next(s["event_id"] for s in told["sources"] if s["n"] == 2)

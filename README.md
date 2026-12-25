@@ -313,6 +313,10 @@ escalation queue), **Commitments** (what you owe and are owed), **Run a pass**, 
 clicking a name overrules the clustering for that person). The header carries the archive
 size, the fitted cut-off, your verdict count and whether the scheduler is on.
 
+Answers appear as they are written (on Ollama; with `backend: openai` they arrive whole),
+and closing the page does not lose one: it is stored when it is finished. The menu in the
+header goes back to an earlier conversation.
+
 Four things about how it is built:
 
 - **It binds to loopback.** `chat_host` is `127.0.0.1`, and `chat.py` refuses any
@@ -324,7 +328,7 @@ Four things about how it is built:
   your browser, so a request with a foreign `Host` or `Origin`, or a post that is not
   JSON, is refused. With `--expose`, open the page by IP address rather than by name.
 - **It owns no reasoning.** Every answer comes from `reason.converse`, the same loop
-  `agent ask` uses, with the same eleven tools and the same citation rule. `reason.py`
+  `agent ask` uses, with the same tools and the same citation rule. `reason.py`
   has one loop in it, and the CLI and the page are both callers. A chat turn is a
   question plus the turns before it — conversation history is passed to the loop so a
   follow-up resolves, but the evidence behind an earlier answer is never replayed, so
@@ -341,7 +345,8 @@ open commitment against what was said afterwards in that conversation or with th
 When a message shows it was done, the panel says *looks done* and quotes the message; you
 answer **done** or **not yet**. A quote that is not in the message word for word is thrown
 away, and nothing closes on its own, because a wrong guess would hide something you still
-owe. You can also close or drop any of them yourself, and undo it for a day.
+owe. Telling the chat works the same way: say *I've sent Nina the lease* and it finds the
+commitment and puts the **done** button under its answer. You can also close or drop any of them yourself, and undo it for a day.
 
 The chat reaches the later layers, which `ask` previously could not see at all:
 

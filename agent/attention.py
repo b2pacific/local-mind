@@ -35,8 +35,10 @@ The label the fit learns from is my own act of attention — a reply, or a star.
 a record of what I did, not an opinion about what deserves doing, and once I start
 answering the queue my verdicts take over from it.
 """
+import hashlib
 import json
 import math
+import operator
 import random
 import re
 from datetime import datetime, timedelta, timezone
@@ -168,12 +170,43 @@ def _event_stream(conn):
         "FROM events ev ORDER BY ev.ts, ev.id")
 
 
+def _store(conn, batch):
+    """Write the measurements that moved, which on most passes is almost none.
+
+    batch: {event_id: (source, features, replied, starred, opened, engaged)}
+    """
+    had = {row[0]: row[1:] for row in db.all_rows(
+        conn, "SELECT event_id, source, features, replied, starred, opened, engaged "
+              "FROM attention_features WHERE event_id = ANY(%s)", (list(batch),))}
+    moved = []
+    for eid, new in batch.items():
+        old = had.get(eid)
+        # The judge keeps its own features in the same row; only these are compared.
+        if old and (old[0],) + old[2:] == (new[0],) + new[2:] \
+                and new[1].items() <= (old[1] or {}).items():
+            continue
+        moved.append((eid, new[0], json.dumps(new[1])) + new[2:])
+    if moved:
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO attention_features "
+                "    (event_id, source, features, replied, starred, opened, engaged) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT (event_id) DO UPDATE SET "
+                "    source = EXCLUDED.source, "
+                "    features = attention_features.features || EXCLUDED.features, "
+                "    replied = EXCLUDED.replied, starred = EXCLUDED.starred, "
+                "    opened = EXCLUDED.opened, engaged = EXCLUDED.engaged", moved)
+    return len(moved)
+
+
 def run_features(cfg, conn):
     """Measure every message against the archive as it stood when it arrived.
 
     One streaming pass in timestamp order, carrying per-sender and per-thread state
     forward, so a sensor can never see its own outcome. Cheap, no model, and recomputed
-    whole each pass so late labels and new audience labels are picked up.
+    whole each pass so late labels and new audience labels are picked up. Only what
+    came out different is written.
     """
     audiences = _audience_labels(conn)
     kinds = _kinds(conn)
@@ -191,107 +224,101 @@ def run_features(cfg, conn):
             my_replies.setdefault(thread, []).append(ts)
 
     senders, threads = {}, {}
-    written, names = 0, set()
-    with conn.cursor() as cur:
-        for (eid, ts, source, thread, sender, recipients, subject, text_len, kind,
-             from_me, raw, text, audience) in rows:
-            raw = raw or {}
-            labels = set(raw.get("labels") or [])
-            sender = sender or ""
-            thread = thread or ""
-            state = senders.setdefault(sender, {
-                "messages": 0, "replied": 0, "latencies": [], "last_ts": None})
-            tstate = threads.setdefault(thread, {
-                "messages": 0, "mine": 0, "waiting": None, "waiting_sender": None})
+    written, moved, names, batch = 0, 0, set(), {}
+    for (eid, ts, source, thread, sender, recipients, subject, text_len, kind,
+         from_me, raw, text, audience) in rows:
+        raw = raw or {}
+        labels = set(raw.get("labels") or [])
+        sender = sender or ""
+        thread = thread or ""
+        state = senders.setdefault(sender, {
+            "messages": 0, "replied": 0, "latencies": [], "last_ts": None})
+        tstate = threads.setdefault(thread, {
+            "messages": 0, "mine": 0, "waiting": None, "waiting_sender": None})
 
-            if from_me:
-                # Credit the answer to whoever I was answering, and to no one else.
-                pending, who = tstate["waiting"], tstate["waiting_sender"]
-                if pending is not None and who in senders:
-                    senders[who]["replied"] += 1
-                    senders[who]["latencies"].append(
-                        max(0.0, (ts - pending).total_seconds() / 3600.0))
-                tstate["waiting"] = None
-                tstate["waiting_sender"] = None
-                tstate["mine"] += 1
-                tstate["messages"] += 1
-                continue
-
-            gap_days = ((ts - state["last_ts"]).total_seconds() / 86400.0
-                        if state["last_ts"] else None)
-            lat = sorted(state["latencies"])
-            feats = {
-                "sender_prior_messages": math.log1p(state["messages"]),
-                "sender_prior_replies": math.log1p(state["replied"]),
-                "sender_reply_rate": (state["replied"] / float(state["messages"])
-                                      if state["messages"] else 0.0),
-                "sender_first_contact": 1.0 if state["messages"] == 0 else 0.0,
-                "sender_ever_replied": 1.0 if state["replied"] else 0.0,
-                "sender_median_reply_h": (math.log1p(lat[len(lat) // 2])
-                                          if lat else 0.0),
-                "days_since_sender": math.log1p(gap_days) if gap_days else 0.0,
-                "seen_sender_before": 0.0 if gap_days is None else 1.0,
-                "thread_prior_messages": math.log1p(tstate["messages"]),
-                "thread_prior_mine": math.log1p(tstate["mine"]),
-                "i_started_thread": 1.0 if tstate["mine"] and not tstate["waiting"]
-                                    else 0.0,
-                "awaiting_my_reply": 1.0 if tstate["waiting"] else 0.0,
-                "recipients": math.log1p(len(recipients or [])),
-                "text_len": math.log1p(text_len or 0),
-                "subject_len": math.log1p(len(subject or "")),
-                "question_marks": math.log1p((text or "").count("?")),
-                "hour_sin": math.sin(2 * math.pi * ts.hour / 24.0),
-                "hour_cos": math.cos(2 * math.pi * ts.hour / 24.0),
-                "weekend": 1.0 if ts.weekday() >= 5 else 0.0,
-                # Availability, not content: it lets the fit tell the shapes apart
-                # without anyone writing down how sources differ.
-                "has_subject": 1.0 if (subject or "").strip() else 0.0,
-                "has_recipients": 1.0 if (recipients or []) else 0.0,
-                "has_labels": 1.0 if labels else 0.0,
-            }
-            for k in kinds:
-                feats["kind_" + k] = 1.0 if kind == k else 0.0
-            for a in audiences:
-                feats["aud_" + a] = 1.0 if audience == a else 0.0
-            feats["aud_none"] = 0.0 if audience else 1.0
-            for src in sources:
-                feats["source_" + src] = 1.0 if source == src else 0.0
-            names |= set(feats)
-
-            replied = any(t > ts for t in my_replies.get(thread, []))
-            # Starring and opening are recorded here only as a convenience for reading
-            # the tables; the label uses event_signals, so every source reports in the
-            # same way and no source is told what it ought to provide.
-            starred = bool(labels & {"STARRED"})
-            opened = None if not labels else ("UNREAD" not in labels)
-            cur.execute(
-                "INSERT INTO attention_features "
-                "    (event_id, source, features, replied, starred, opened, engaged) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s) "
-                "ON CONFLICT (event_id) DO UPDATE SET "
-                "    source = EXCLUDED.source, "
-                "    features = attention_features.features || EXCLUDED.features, "
-                "    replied = EXCLUDED.replied, starred = EXCLUDED.starred, "
-                "    opened = EXCLUDED.opened, engaged = EXCLUDED.engaged",
-                (eid, source, json.dumps(feats), replied, starred, opened,
-                 replied or starred))
-            written += 1
-            if written % 500 == 0:
-                progress("  measured %d message(s)" % written)
-
-            state["messages"] += 1
-            state["last_ts"] = ts
+        if from_me:
+            # Credit the answer to whoever I was answering, and to no one else.
+            pending, who = tstate["waiting"], tstate["waiting_sender"]
+            if pending is not None and who in senders:
+                senders[who]["replied"] += 1
+                senders[who]["latencies"].append(
+                    max(0.0, (ts - pending).total_seconds() / 3600.0))
+            tstate["waiting"] = None
+            tstate["waiting_sender"] = None
+            tstate["mine"] += 1
             tstate["messages"] += 1
-            if tstate["waiting"] is None:
-                tstate["waiting"] = ts
-                tstate["waiting_sender"] = sender
+            continue
+
+        gap_days = ((ts - state["last_ts"]).total_seconds() / 86400.0
+                    if state["last_ts"] else None)
+        lat = sorted(state["latencies"])
+        feats = {
+            "sender_prior_messages": math.log1p(state["messages"]),
+            "sender_prior_replies": math.log1p(state["replied"]),
+            "sender_reply_rate": (state["replied"] / float(state["messages"])
+                                  if state["messages"] else 0.0),
+            "sender_first_contact": 1.0 if state["messages"] == 0 else 0.0,
+            "sender_ever_replied": 1.0 if state["replied"] else 0.0,
+            "sender_median_reply_h": (math.log1p(lat[len(lat) // 2])
+                                      if lat else 0.0),
+            "days_since_sender": math.log1p(gap_days) if gap_days else 0.0,
+            "seen_sender_before": 0.0 if gap_days is None else 1.0,
+            "thread_prior_messages": math.log1p(tstate["messages"]),
+            "thread_prior_mine": math.log1p(tstate["mine"]),
+            "i_started_thread": 1.0 if tstate["mine"] and not tstate["waiting"]
+                                else 0.0,
+            "awaiting_my_reply": 1.0 if tstate["waiting"] else 0.0,
+            "recipients": math.log1p(len(recipients or [])),
+            "text_len": math.log1p(text_len or 0),
+            "subject_len": math.log1p(len(subject or "")),
+            "question_marks": math.log1p((text or "").count("?")),
+            "hour_sin": math.sin(2 * math.pi * ts.hour / 24.0),
+            "hour_cos": math.cos(2 * math.pi * ts.hour / 24.0),
+            "weekend": 1.0 if ts.weekday() >= 5 else 0.0,
+            # Availability, not content: it lets the fit tell the shapes apart
+            # without anyone writing down how sources differ.
+            "has_subject": 1.0 if (subject or "").strip() else 0.0,
+            "has_recipients": 1.0 if (recipients or []) else 0.0,
+            "has_labels": 1.0 if labels else 0.0,
+        }
+        for k in kinds:
+            feats["kind_" + k] = 1.0 if kind == k else 0.0
+        for a in audiences:
+            feats["aud_" + a] = 1.0 if audience == a else 0.0
+        feats["aud_none"] = 0.0 if audience else 1.0
+        for src in sources:
+            feats["source_" + src] = 1.0 if source == src else 0.0
+        names |= set(feats)
+
+        replied = any(t > ts for t in my_replies.get(thread, []))
+        # Starring and opening are recorded here only as a convenience for reading
+        # the tables; the label uses event_signals, so every source reports in the
+        # same way and no source is told what it ought to provide.
+        starred = bool(labels & {"STARRED"})
+        opened = None if not labels else ("UNREAD" not in labels)
+        batch[eid] = (source, feats, replied, starred, opened, replied or starred)
+        written += 1
+        if len(batch) >= 500:
+            moved += _store(conn, batch)
+            batch = {}
+            progress("  measured %d message(s)" % written)
+
+        state["messages"] += 1
+        state["last_ts"] = ts
+        tstate["messages"] += 1
+        if tstate["waiting"] is None:
+            tstate["waiting"] = ts
+            tstate["waiting_sender"] = sender
+    if batch:
+        moved += _store(conn, batch)
 
     engaged = db.scalar(conn, "SELECT count(*) FROM attention_features WHERE engaged")
     per_source = db.all_rows(
         conn, "SELECT source, count(*), count(*) FILTER (WHERE engaged) "
               "FROM attention_features GROUP BY 1 ORDER BY 1")
-    print("\nattention features: %d message(s) measured with %d sensor(s); "
-          "%d show attention I paid" % (written, len(names), engaged or 0))
+    print("\nattention features: %d message(s) measured with %d sensor(s), "
+          "%d changed; %d show attention I paid"
+          % (written, len(names), moved, engaged or 0))
     for src, total, eng in per_source:
         print("  %-10s %6d measured, %5d acted on (%.1f%%)"
               % (src, total, eng, 100.0 * eng / total if total else 0))
@@ -557,7 +584,7 @@ def _labels(conn):
         return []
     rows = db.all_rows(
         conn, "SELECT event_id, features FROM attention_features "
-              "WHERE event_id = ANY(%s)", (sorted(labels),))
+              "WHERE event_id = ANY(%s) ORDER BY event_id", (sorted(labels),))
     return [(feats or {}, labels[eid]) for eid, feats in rows if eid in labels]
 
 
@@ -568,6 +595,10 @@ def learned_cutoff(conn):
     return row[0] if row and row[0] is not None else None
 
 
+# In C from Python 3.12 on, which is most of what makes a large archive quick to fit.
+_dot = getattr(math, "sumprod", None) or (lambda a, b: sum(map(operator.mul, a, b)))
+
+
 def _fit(samples, names, l2, epochs, lr):
     """Plain logistic regression, standardized, L2, full-batch gradient descent.
 
@@ -575,25 +606,24 @@ def _fit(samples, names, l2, epochs, lr):
     directions imply rather than something I stated outright.
     """
     n = len(samples)
-    mean = {k: sum(x.get(k, 0.0) for x, _y in samples) / n for k in names}
-    var = {k: sum((x.get(k, 0.0) - mean[k]) ** 2 for x, _y in samples) / n
-           for k in names}
-    std = {k: math.sqrt(v) if v > 1e-12 else 1.0 for k, v in var.items()}
-    w = {k: 0.0 for k in names}
-    b = 0.0
+    want = [float(y) for _x, y in samples]
+    mean, std, cols = {}, {}, {}
+    for k in names:
+        col = [float(x.get(k, 0.0)) for x, _y in samples]
+        mean[k] = sum(col) / n
+        var = sum((v - mean[k]) ** 2 for v in col) / n
+        std[k] = math.sqrt(var) if var > 1e-12 else 1.0
+        if var > 1e-12:         # one that never varies can carry no weight
+            cols[k] = [(v - mean[k]) / std[k] for v in col]
+    live, columns = list(cols), list(cols.values())
+    rows = list(zip(*columns)) if columns else [()] * n
+    w, b = [0.0] * len(live), 0.0
     for _epoch in range(epochs):
-        gw = {k: 0.0 for k in names}
-        gb = 0.0
-        for x, y in samples:
-            z = b + sum(w[k] * (x.get(k, 0.0) - mean[k]) / std[k] for k in names)
-            err = sigmoid(z) - float(y)
-            gb += err
-            for k in names:
-                gw[k] += err * (x.get(k, 0.0) - mean[k]) / std[k]
-        b -= lr * gb / n
-        for k in names:
-            w[k] -= lr * (gw[k] / n + l2 * w[k])
-    return w, b, mean, std
+        err = [sigmoid(b + _dot(w, row)) - y for row, y in zip(rows, want)]
+        b -= lr * sum(err) / n
+        w = [wk - lr * (_dot(err, col) / n + l2 * wk) for wk, col in zip(w, columns)]
+    fitted = dict(zip(live, w))
+    return {k: fitted.get(k, 0.0) for k in names}, b, mean, std
 
 
 def _score_with(w, b, mean, std, x):
@@ -630,6 +660,15 @@ def run_train(cfg, conn):
         print("attention train: every label is the same outcome; nothing to learn yet")
         return None
 
+    settings = [cfg["attention_" + k] for k in ("seed", "holdout", "l2", "epochs", "lr")]
+    seen = hashlib.sha256(repr((settings, samples)).encode("utf-8")).hexdigest()
+    row = db.one(conn, "SELECT cutoff, metrics->>'seen' FROM attention_weights "
+                       "WHERE name = %s", (WEIGHTS_KEY,))
+    if row and row[0] is not None and row[1] == seen:
+        print("attention train: nothing new since the last fit; cut-off stays %.3f"
+              % row[0])
+        return row[0]
+
     names = sorted({k for x, _y in samples for k in x})
     rng = random.Random(int(cfg["attention_seed"]))
     rng.shuffle(samples)
@@ -658,7 +697,7 @@ def run_train(cfg, conn):
             (WEIGHTS_KEY, json.dumps(w), b, json.dumps(mean), json.dumps(std), cutoff,
              len(train), json.dumps({"f1": f1, "precision": precision,
                                      "recall": recall, "holdout": len(test),
-                                     "base_rate": base})))
+                                     "base_rate": base, "seen": seen})))
     strongest = sorted(w.items(), key=lambda kv: -abs(kv[1]))[:6]
     print("attention train: %d label(s) (%.0f%% positive), cut-off %.3f chosen by F1 "
           "on %d held out\n  F1 %.2f, precision %.2f, recall %.2f"

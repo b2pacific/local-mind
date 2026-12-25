@@ -18,7 +18,7 @@ grounded answers any more grounded.
 import json
 import re
 
-from . import db, llm, retrieve, tools
+from . import db, extract, llm, retrieve, tools
 
 SYSTEM = ("You are one person's assistant. You hold the memory of their own email and "
           "messages, and you can also use a real web browser to look things up and do "
@@ -221,7 +221,7 @@ def _history_block(history, limit, chars):
     return "Earlier in this conversation:\n" + "\n".join(out) + "\n\n"
 
 
-def _reply(cfg, name, question, history_block, fallback=""):
+def _reply(cfg, name, question, history_block, fallback="", on_text=None):
     """Reply when nothing was gathered, without narrating that fact.
 
     The first version of this prompt opened by announcing that nothing had been looked
@@ -236,13 +236,13 @@ def _reply(cfg, name, question, history_block, fallback=""):
         REPLY_PROMPT.replace("{HISTORY}", history_block)
                     .replace("{QUESTION}", question),
         num_ctx=int(cfg["ask_num_ctx"]),
-        mock=lambda: fallback or "mock reply"))
+        mock=lambda: fallback or "mock reply", on_text=on_text))
     return (text or "").strip() or fallback
 
 
 def _solve(cfg, conn, question, entity_id=None, since=None, until=None,
            max_steps=None, history=None, on_step=None, search=None,
-           probe=None, archive_seen=False):
+           probe=None, archive_seen=False, on_text=None):
     """Drive the tool loop and write the answer. Returns (text, steps, citations).
 
     Prints nothing: `answer` wraps this for the command line and `chat.py` wraps it for
@@ -255,11 +255,26 @@ def _solve(cfg, conn, question, entity_id=None, since=None, until=None,
     cites = Citations()
     steps = []
 
+    # Before anything is looked up: nothing in the archive can know what they did today.
+    # Asked on its own because a small model choosing among a dozen tools never picks it.
+    heard = None if (entity_id or since or until) else extract.heard(cfg, conn, question)
+    if heard:
+        commitment_id, what, source = heard
+        args = {"commitment": commitment_id}
+        if on_step:
+            on_step("mark_done", args)
+        steps.append(("mark_done", args,
+                      "They are telling you this is done: %s%s. It stays open until they "
+                      "press the done button the chat page now shows for it. Reply in one "
+                      "or two sentences: acknowledge it and ask them to press done."
+                      % (what, " [%d]" % cites.cite(source) if source else "")))
+        max_steps = 0
+
     # The gate in gate.py has seen whether searching helped on messages like this one
     # before. When it is confident it would not, there is nothing to drive the loop
     # with, so the loop is not run at all. `None` means it has no opinion yet.
-    if search is False and not (entity_id or since or until):
-        return _reply(cfg, name, question, history_block), [], cites
+    if search is False and not heard and not (entity_id or since or until):
+        return _reply(cfg, name, question, history_block, on_text=on_text), [], cites
 
     # A pre-filter from the caller is an instruction, not a suggestion: seed the
     # transcript with that narrowed search so the model starts from inside the window.
@@ -305,7 +320,8 @@ def _solve(cfg, conn, question, entity_id=None, since=None, until=None,
                 # a greeting come back as a report about an unrelated email. The reply
                 # prompt forbids claiming anything about the archive, so the worst case
                 # is an unhelpful reply rather than an invented one.
-                return _reply(cfg, name, question, history_block, direct), [], cites
+                return _reply(cfg, name, question, history_block, direct,
+                              on_text), [], cites
             # No answer text and nothing gathered: the loop did not work. A single
             # search is a better last resort than silence.
             if not steps:
@@ -357,7 +373,8 @@ def _solve(cfg, conn, question, entity_id=None, since=None, until=None,
                     .replace("{QUESTION}", question)
                     .replace("{TRANSCRIPT}", _transcript(steps)),
         num_ctx=int(cfg["ask_num_ctx"]),
-        mock=lambda n=len(steps): "mock answer from %d observation(s) [1]" % n))
+        mock=lambda n=len(steps): "mock answer from %d observation(s) [1]" % n,
+        on_text=on_text))
     text = (text or "").strip() or "The archive did not give me enough to answer that."
     return text, steps, cites
 
@@ -378,18 +395,23 @@ def _log(conn, question, text, cites, steps):
 
 
 def converse(cfg, conn, question, history=None, max_steps=None, search=None,
-             probe=None, archive_seen=False):
+             probe=None, archive_seen=False, on_step=None, on_text=None):
     """One turn of a chat. Same loop, structured result, nothing printed.
 
     `archive_seen` says an earlier turn in `history` already drew on the archive.
+    `on_step` hears of each tool as it starts, `on_text` the answer as it is written.
     """
     trace = []
+
+    def step(tool, args):
+        trace.append({"tool": tool, "args": {k: v for k, v in args.items()
+                                             if not k.startswith("_")}})
+        if on_step:
+            on_step(tool)
+
     text, steps, cites = _solve(
         cfg, conn, question, max_steps=max_steps, history=history, search=search,
-        probe=probe, archive_seen=archive_seen,
-        on_step=lambda tool, args: trace.append(
-            {"tool": tool, "args": {k: v for k, v in args.items()
-                                    if not k.startswith("_")}}))
+        probe=probe, archive_seen=archive_seen, on_step=step, on_text=on_text)
     sources = _log(conn, question, text, cites, steps)
     return {
         "text": text,

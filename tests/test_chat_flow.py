@@ -9,6 +9,7 @@ end.
 """
 import base64
 import json
+import socket
 import sys
 import tempfile
 import threading
@@ -180,7 +181,7 @@ def the_page(conn, root):
         try:
             page = browser.new_page()
             page.goto(root + "/")
-            page.wait_for_selector("text=look it up")
+            page.wait_for_selector("#turns >> text=look it up")
             check("the gate's label is the configured one",
                   "/%d)" % load()["gate_min_labels"] in page.inner_text("#stat")
                   or "gate fitted" in page.inner_text("#stat"), True)
@@ -231,6 +232,164 @@ def the_page(conn, root):
             browser.close()
 
 
+def as_it_happens(cfg, conn, root):
+    """An answer heard while it is written, and a commitment closed by saying so."""
+    def lines(message, session):
+        req = urllib.request.Request(
+            root + "/api/chat", headers={"Content-Type": "application/json"},
+            data=json.dumps({"session": session, "message": message,
+                             "stream": True}).encode())
+        with urllib.request.urlopen(req, timeout=60) as res:
+            return [json.loads(line) for line in res]
+
+    print("\nas it happens")
+    session = chat.new_session(conn)
+    got = lines("what about the lease?", session)
+    check("the tools, then the words, then the whole turn",
+          [next(iter(e)) for e in got], ["step", "text", "done"])
+    check("and the turn is the stored one", got[-1]["done"]["text"],
+          chat.history(conn, session)[-1][1])
+    real = llm.chat
+
+    def fails_late(*args, on_text=None, **kw):
+        if not on_text:
+            return real(*args, **kw)    # choosing a step, not answering
+        on_text("half an ans")
+        raise Unavailable("the model went away")
+
+    llm.chat = fails_late
+    try:
+        got = lines("and then?", session)
+    finally:
+        llm.chat = real
+    check("a failure half way is said, not left hanging", got[-1],
+          {"error": "the model went away"})
+
+    released, answered = threading.Event(), threading.Event()
+
+    def slow(*args, on_text=None, **kw):
+        if not on_text:
+            return real(*args, **kw)    # choosing a step, not answering
+        on_text("one")
+        released.wait(10)
+        for _ in range(50):
+            on_text("two " * 5000)
+        answered.set()
+        return "the whole answer"
+
+    llm.chat = slow
+    try:
+        body = json.dumps({"session": session, "message": "walk away",
+                           "stream": True}).encode()
+        sock = socket.create_connection(("127.0.0.1", int(root.rsplit(":", 1)[1])))
+        sock.sendall(b"POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: "
+                     b"application/json\r\nContent-Length: %d\r\n\r\n%s"
+                     % (len(body), body))
+        seen = b""
+        while b'"one"' not in seen:
+            seen += sock.recv(4096)
+        sock.close()
+        released.set()
+        answered.wait(10)
+        for _ in range(50):
+            if chat.history(conn, session)[-1][1] == "the whole answer":
+                break
+            time.sleep(0.1)
+    finally:
+        llm.chat = real
+    check("closing the page does not lose the answer",
+          chat.history(conn, session)[-1][1], "the whole answer")
+    check("thinking is never shown, even half of it",
+          [llm._visible(t) for t in ("<thi", "<think>hm", "<think>hm</think>Yes", "a <b",
+                                     "Yes<think>")], ["", "", "Yes", "a <b", "Yes"])
+
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO commitments (description) VALUES ('call the plumber') "
+                    "RETURNING id")
+        cid = cur.fetchone()[0]
+    real_step, asked = llm.json_object, []
+
+    def hears(number, when="past", which="ticks it off"):
+        def model(_cfg, prompt, *_a, tag=None, **_k):
+            asked.append(tag)
+            return {"heard": {"number": number, "when": when}, "tick": {"which": which}
+                    }.get(tag, {"tool": "answer", "answer": "ok"})
+        return model
+
+    def suggestions():
+        return db.all_rows(conn, "SELECT status, suggested_quote FROM commitments "
+                                 "WHERE id = %s", (cid,))[0]
+
+    try:
+        for said in ((0,), (99,), ("1",), (None,), (1, "not yet"),
+                     (1, "past", "still to do"), (1, "past", None)):
+            llm.json_object = hears(*said)
+            lines("nice weather", session)
+        check("nothing is marked unless both answers say so", suggestions(),
+              ("open", None))
+        del asked[:]
+        lines("did I call the plumber?", session)
+        check("a question is not even considered",
+              "heard" in asked, False)
+        llm.json_object = hears(1)              # the newest is listed first
+        got = lines("I called the plumber", session)
+    finally:
+        llm.json_object = real_step
+    check("saying so closes nothing, and keeps my words", suggestions(),
+          ("open", "I called the plumber"))
+    check("and it does not go looking", [s["tool"] for s in got[-1]["done"]["steps"]],
+          ["mark_done"])
+    check("nor does it count as a search", db.scalar(
+        conn, "SELECT searched FROM chat_turns WHERE id = %s", (got[-1]["done"]["turn"],)),
+        False)
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            page = browser.new_page()
+            page.goto(root + "/")
+            page.click(".finish [data-said=done]")
+            page.wait_for_function("!document.querySelector('.finish button')")
+            check("the button under the answer does", db.scalar(
+                conn, "SELECT status FROM commitments WHERE id = %s", (cid,)), "done")
+
+            page.click("#fresh")
+            page.wait_for_function("document.querySelector('#past').value === ''")
+            check("a new conversation is empty", page.inner_text("#turns"), "")
+            page.select_option("#past", str(session))
+            page.wait_for_selector("#turns >> text=I called the plumber")
+            check("and the old one is a choice away",
+                  page.evaluate("session"), session)
+            hold = threading.Event()
+
+            def slow_answer(*args, on_text=None, **kw):
+                if not on_text:
+                    return real(*args, **kw)    # choosing a step, not answering
+                on_text("The lease is <i>nearly")
+                hold.wait(10)
+                return "The lease is nearly signed."
+
+            llm.chat = slow_answer
+            try:
+                page.fill("#input", "how is the lease?")
+                page.click("#send")
+                page.wait_for_selector("text=The lease is <i>nearly")
+                check("words are on the page before the answer is finished",
+                      page.is_disabled("#send"), True)
+                hold.set()
+                page.wait_for_function("!busy", timeout=20000)
+                page.wait_for_timeout(500)
+                check("then the finished one, once", page.inner_text("#turns").count(
+                    "The lease is"), 1)
+            finally:
+                hold.set()
+                llm.chat = real
+        finally:
+            browser.close()
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM commitments WHERE id = %s", (cid,))
+
+
 def starting_over(cfg, conn):
     """reset --derived: everything learned goes, everything said stays."""
     args = cli.build_parser().parse_args(["reset", "--derived", "--yes"])
@@ -273,6 +432,9 @@ def main():
     cfg["my_name"] = "Me Myself"
     cfg["my_emails"] = [ME]
     cfg["attention_min_labels"] = 10
+    # Five messages are held out to choose the cut-off, so which five decides whether
+    # anything clears it. This is a split where something does.
+    cfg["attention_seed"] = 41
     cfg["attention_signal_min_messages"] = 2
     cfg["work_dir"] = tempfile.mkdtemp(prefix="agent-chat-work-")
 
@@ -663,6 +825,7 @@ def main():
         outages(cfg, conn, root)
         leftovers(cfg, conn)
         the_page(conn, root)
+        as_it_happens(cfg, conn, root)
         starting_over(cfg, conn)
 
         # ------------------------------------------ it never leaves this machine
