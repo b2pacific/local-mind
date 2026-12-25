@@ -144,7 +144,7 @@ The scheduler runs ten passes, each on its own clock (seconds, in `config.json`)
 | Pass | Default | What it does |
 |---|---|---|
 | `sync` | 60 | Gmail → event log → identity resolution → embeddings |
-| `extract` | 21600 | reads new messages for facts and commitments |
+| `extract` | 21600 | reads new messages for facts and commitments, and notices commitments that look done |
 | `episodes` | 21600 | summarizes threads, and rolls up each day |
 | `signals` | 3600 | asks Gmail what you did with each message: trashed, archived, starred, read |
 | `audiences` | 86400 | clusters correspondents by how you write to them |
@@ -309,7 +309,7 @@ asking a question beats remembering subcommands, and because the queue and the d
 need somewhere you will actually look.
 
 Beside the conversation: **Only you can answer** (identity merges), **Needs you** (the
-escalation queue), **Run a pass**, and **Groups** (the clustered audiences, where
+escalation queue), **Commitments** (what you owe and are owed), **Run a pass**, and **Groups** (the clustered audiences, where
 clicking a name overrules the clustering for that person). The header carries the archive
 size, the fitted cut-off, your verdict count and whether the scheduler is on.
 
@@ -329,11 +329,19 @@ Four things about how it is built:
   question plus the turns before it — conversation history is passed to the loop so a
   follow-up resolves, but the evidence behind an earlier answer is never replayed, so
   every claim still rests on a tool call made for it.
-- **It can act, within a fence.** It records verdicts on escalations and runs a pass
+- **It can act, within a fence.** It records verdicts on escalations, closes a commitment
+  when you say so, and runs a pass
   that was going to run anyway, one at a time, in a background thread. It cannot write
   to the event log, cannot delete, and cannot send mail — the Gmail scope is read-only
   and `test_local_only.py` asserts it stays that way. A verdict can be changed, so a
   misclick is not permanent.
+
+**Commitments are closed by you.** After reading new mail, the `extract` pass checks each
+open commitment against what was said afterwards in that conversation or with that person.
+When a message shows it was done, the panel says *looks done* and quotes the message; you
+answer **done** or **not yet**. A quote that is not in the message word for word is thrown
+away, and nothing closes on its own, because a wrong guess would hide something you still
+owe. You can also close or drop any of them yourself, and undo it for a day.
 
 The chat reaches the later layers, which `ask` previously could not see at all:
 
@@ -767,6 +775,7 @@ you leave out uses the default. Start from the template: `cp config.example.json
 | `gate_min_labels` | `4` | rulings before the fitted vote starts; an exact repeat needs none |
 | `agent_stop_grace_s` | `20` | how long to wait for a pass on ctrl-c |
 | `extract_limit` / `extract_min_chars` | `60` / `120` | events per pass; shorter ones hold no facts |
+| `commitment_check_limit` | `20` | open commitments checked against newer messages per pass |
 | `episode_limit` / `episode_sources` | `20` / `["gmail"]` | per pass; which sources have real threads |
 | `segment_gap_hours` / `segment_min_me_messages` | `6` / `3` | what makes a conversation, and whether it teaches anything |
 | `segment_max_chars` / `segment_sources` | `4000` / both | segment size cap; which sources to learn from |

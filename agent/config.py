@@ -157,6 +157,7 @@ DEFAULTS = {
     # derived layers
     "extract_limit": 60,        # events per extract pass
     "extract_min_chars": 120,   # shorter events carry no extractable facts
+    "commitment_check_limit": 20,   # open commitments checked against new mail per pass
     "episode_limit": 20,        # threads (and days) summarized per pass
     "episode_sources": ["gmail"],  # sources whose threads are conversations
     "fact_min_confidence": 0.5,

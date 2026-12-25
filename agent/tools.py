@@ -171,7 +171,7 @@ def recent_messages(cfg, conn, args, cite):
 def open_commitments(cfg, conn, args, cite):
     """Layer 4: what is outstanding, in either direction."""
     sql = ("SELECT c.id, c.direction, c.description, c.due_at, p.display_name, "
-           "       c.source_event_id "
+           "       c.source_event_id, c.suggested_quote, c.suggested_event_id "
            "FROM commitments c LEFT JOIN entities p "
            "  ON p.id = c.counterparty_entity_id "
            "WHERE c.status = 'open' ")
@@ -187,13 +187,16 @@ def open_commitments(cfg, conn, args, cite):
     if not rows:
         return "No open commitments recorded."
     out = ["%d open commitment(s):" % len(rows)]
-    for _cid, direction, desc, due, who, src in rows:
+    for _cid, direction, desc, due, who, src, quote, later in rows:
         n = cite(src) if src else None
         out.append("- %s | %s%s | %s%s"
                    % ("I owe" if direction == "i_owe" else "owed to me",
                       who or "unknown",
                       " | due " + due.strftime("%Y-%m-%d") if due else "",
                       desc, " [%d]" % n if n else ""))
+        if quote:
+            out.append('    maybe done already, not confirmed: "%s"%s'
+                       % (quote, " [%d]" % cite(later) if later else ""))
     return _clip("\n".join(out))
 
 

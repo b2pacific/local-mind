@@ -131,6 +131,14 @@ CREATE TABLE IF NOT EXISTS commitments (
 CREATE INDEX IF NOT EXISTS commitments_open_idx ON commitments (status, due_at) WHERE status = 'open';
 CREATE UNIQUE INDEX IF NOT EXISTS commitments_source_key ON commitments
     (source_event_id, md5(description));
+-- A later message that reads as if this was done, quoted. It is only ever a question:
+-- `status` changes when I answer it, because a wrong guess would hide a real debt.
+ALTER TABLE commitments ADD COLUMN IF NOT EXISTS suggested_quote TEXT;
+ALTER TABLE commitments ADD COLUMN IF NOT EXISTS suggested_event_id BIGINT
+    REFERENCES events(id) ON DELETE SET NULL;
+-- Messages up to here were already read for that, so each is paid for once.
+ALTER TABLE commitments ADD COLUMN IF NOT EXISTS checked_event_id BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE commitments ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
 
 -- --------------------------------------------------------- 5. search index
 CREATE TABLE IF NOT EXISTS chunks (

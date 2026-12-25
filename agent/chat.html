@@ -104,6 +104,20 @@
   .decide .q{font-size:13.5px; margin-bottom:5px}
   .decide .q b{overflow-wrap:anywhere}
   .decide .meta{font-size:12px; color:var(--muted); margin-bottom:7px}
+  .owe{border:1px solid var(--line); border-radius:var(--radius); padding:9px;
+       margin-bottom:8px}
+  .owe.asks{border-color:var(--warn)}
+  .owe .meta{font-size:12px; color:var(--muted); overflow-wrap:anywhere}
+  .owe .late{color:var(--warn)}
+  .owe .what{font-size:13.5px; margin:2px 0 6px; overflow-wrap:anywhere}
+  .owe .quote{font-size:12px; color:var(--warn); margin-bottom:7px;
+              overflow-wrap:anywhere}
+  .owe .acts{display:flex; gap:6px}
+  .owe .acts button{font-size:12px; padding:2px 8px}
+  .closed{font-size:12px; color:var(--muted); display:flex; gap:7px;
+          align-items:baseline; padding:3px 0}
+  .closed span{overflow-wrap:anywhere}
+  .closed button{font-size:11px; padding:1px 7px; margin-left:auto; flex:none}
   .grp{border:1px solid var(--line); border-radius:var(--radius); padding:9px;
        margin-bottom:8px}
   .grp .gname{font-size:13.5px; font-weight:600; margin-bottom:2px}
@@ -142,6 +156,9 @@
     <h2>Needs you</h2>
     <p class="hint" id="qhint"></p>
     <div id="queue"></div>
+    <h2 style="margin-top:18px">Commitments</h2>
+    <p class="hint" id="chint"></p>
+    <div id="commitments"></div>
     <h2 style="margin-top:18px">Run a pass</h2>
     <p class="hint">Only what the loop would run anyway.</p>
     <div class="passes" id="passes"></div>
@@ -293,6 +310,30 @@ function drawDecisions(list){
     </div>`).join("");
 }
 
+function drawCommitments(c){
+  if (!c) return;
+  $("#chint").textContent = c.total > c.open.length
+    ? `The first ${c.open.length} of ${c.total}. Only you can close one.`
+    : c.total ? "Only you can close one." : "";
+  $("#commitments").innerHTML = (c.open.length ? c.open.map(o => `
+    <div class="owe${o.quote ? " asks" : ""}" data-id="${o.id}">
+      <div class="meta">${o.mine ? "you owe" : "owed to you by"} ${
+        esc(o.who || "someone")}${o.due
+          ? ` · <span class="${o.late ? "late" : ""}">due ${esc(o.due)}</span>`
+          : o.said ? ` · said ${esc(o.said)}` : ""}</div>
+      <div class="what">${esc(o.what)}</div>
+      ${o.quote ? `<div class="quote">Looks done: “${esc(o.quote)}”</div>` : ""}
+      <div class="acts">
+        <button data-said="done">done</button>
+        ${o.quote ? `<button data-said="keep">not yet</button>` : ""}
+        <button data-said="dropped">drop</button>
+      </div>
+    </div>`).join("") : `<div class="empty">Nothing outstanding.</div>`)
+    + c.closed.map(o => `<div class="closed" data-id="${o.id}">
+        <span>${esc(o.status)}: ${esc(o.what)}</span>
+        <button data-said="open">undo</button></div>`).join("");
+}
+
 function drawGroups(list){
   $("#groups").innerHTML = list.length ? list.map(g => `
     <div class="grp">
@@ -364,6 +405,7 @@ async function refresh(){
   if (asked === null || asked === session) drawTurns(s);
   drawQueue(s.queue); drawOverview(s.overview); drawPasses(s.names, s.passes);
   drawDecisions(s.reviews || []); drawGroups(s.groups || []);
+  drawCommitments(s.commitments);
   drawScheduler(s.scheduler); drawActing(s.act);
   return s;
 }
@@ -483,6 +525,18 @@ $("#decisions").addEventListener("click", async ev => {
                         {id:Number(card.dataset.id), action:btn.dataset.a});
     drawDecisions(r.reviews); drawGroups(r.groups); drawOverview(r.overview);
   } catch (e) { card.querySelector(".meta").textContent = e.message; }
+});
+
+$("#commitments").addEventListener("click", async ev => {
+  const btn = ev.target.closest("button[data-said]");
+  if (!btn) return;
+  const row = btn.closest("[data-id]");
+  row.querySelectorAll("button").forEach(b => b.disabled = true);
+  try {
+    const r = await api("/api/commitment",
+                        {id:Number(row.dataset.id), said:btn.dataset.said});
+    drawCommitments(r.commitments);
+  } catch (e) { $("#chint").textContent = e.message; }
 });
 
 $("#groups").addEventListener("click", async ev => {
