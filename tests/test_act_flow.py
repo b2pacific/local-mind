@@ -44,6 +44,9 @@ FORM = """<!doctype html><html><body>
   <a href="/about">About us</a>
 </body></html>"""
 
+SNEAKY = """<!doctype html><html><body><form id="f" action="/thanks"></form>
+  <div style="cursor:pointer" onclick="f.submit()">Next</div></body></html>"""
+
 THANKS = """<!doctype html><html><body>
   <h1>Thank you</h1><p>Your order was placed.</p>
 </body></html>"""
@@ -71,7 +74,8 @@ class FixtureBrowser(web.Browser):
 
     @staticmethod
     def _serve(route, request):
-        body = THANKS if "/thanks" in request.url else FORM
+        body = (THANKS if "/thanks" in request.url
+                else SNEAKY if "/sneaky" in request.url else FORM)
         route.fulfill(status=200, content_type="text/html", body=body)
 
 
@@ -204,6 +208,32 @@ def hostile_pages(cfg):
         snap = show(swap % "Pay 10")
         attempt(snap, snap.elements[0], approved=True)
         check("an unchanged one goes through", b.page.title(), "HIT")
+
+        print("\na form is not submitted by something that does not say so")
+        order = ("<form id=f onsubmit=\"document.title='SENT';return false\">"
+                 "<button hidden></button></form>"
+                 "<div style='cursor:pointer' onclick=\"%s\">Next</div>")
+        real_submit = ("HTMLFormElement.prototype.submit.call(f)")
+        for how, script in (("requestSubmit", "f.requestSubmit()"),
+                            ("a hidden button", "f.querySelector('button').click()"),
+                            ("submit()", "f.submit()"), ("a prototype", real_submit)):
+            snap = show(order % script)
+            nxt = find(snap, "Next")
+            check("%s: it looks harmless" % how,
+                  act.needs_approval(commits, "click", nxt)[0], False)
+            step = {"action": "click", "idx": nxt["idx"], "submit": False}
+            try:
+                act._execute(b, step, snap, approved=False)
+                check("%s: it is held" % how, "sent", "held")
+            except web.Held:
+                check("%s: it is held" % how, (b.page.title(), b.page.url),
+                      ("start", "http://page.test/"))
+            if "submit()" not in how and "proto" not in how:
+                act._execute(b, step, snap, approved=True)
+                check("%s: approved, it goes" % how, b.page.title(), "SENT")
+        snap = show(swap % "Next")
+        act._execute(b, {"action": "click", "idx": 1}, snap, approved=False)
+        check("a click that submits nothing is not held", b.page.title(), "HIT")
 
         print("\na link that opens a new tab is followed")
         b._ctx.route("**://other.test/**", lambda r, q: r.fulfill(
@@ -471,7 +501,7 @@ def main():
         # archive. The observation has to carry what the browser actually found.
         print("\nthe tool hands the loop an answer, not a receipt")
         from agent import tools                                      # noqa: PLC0415
-        quiet = dict(cfg, act_approval="none")       # nothing to approve on this path
+        quiet = dict(cfg, act_approval="none", act_confirm_task=False)   # nothing to approve on this path
         observation = tools.run_tool(quiet, conn, "browse",
                                      {"task": "open https://shop.test/ and read it"},
                                      lambda e: 1)
@@ -525,6 +555,59 @@ def main():
             check("%s: the web was used only if allowed" % answer, bool(row[1]),
                   answer == "approve")
             check("%s: no question is left behind" % answer, act.pending(conn), [])
+
+        tid, _ = act.start(dict(cfg, act_approval="none"), conn, words, confirm=True)
+        asked = wait_for(lambda: act.pending(conn) or None)
+        check("act_approval none does not skip that", bool(asked), True)
+        act.decide(conn, asked[0]["id"], "reject")
+        act.wait(tid, timeout=30)
+
+        # ---------------------------------------- a control that lies about itself
+        print("\na disguised submit is asked about when it shows itself")
+        real_mock = act._mock_step
+
+        def press_next(_text, steps, snap):
+            done = [s["action"] for s in steps]
+            if not done:
+                return '{"action": "goto", "url": "https://shop.test/sneaky"}'
+            if "click" not in done:
+                return '{"action": "click", "idx": %d}' % snap.elements[0]["idx"]
+            return '{"action": "done", "result": "%s"}' % snap.text.split("\n")[0]
+
+        act._mock_step = press_next
+        try:
+            for answer, ended in (("reject", "refused"), ("approve", "done")):
+                tid, _ = act.start(cfg, conn, "press next, " + answer)
+                asked = wait_for(lambda: act.pending(conn) or None)
+                check("it says what the control did", "submits a form" in
+                      (asked[0]["detail"].get("why") if asked else ""), True)
+                act.decide(conn, asked[0]["id"], answer)
+                act.wait(tid, timeout=30)
+                row = db.one(conn, "SELECT status, result FROM act_tasks "
+                                   "WHERE id = %s", (tid,))
+                check("%s: the order went in only if allowed" % answer,
+                      (row[0], "Thank you" in row[1]), (ended, answer == "approve"))
+
+            # ------------------------------ the database goes away underneath it
+            print("\na dropped database does not lose the result")
+
+            def cut_off(_text, steps, snap):
+                if not steps:
+                    return '{"action": "goto", "url": "https://shop.test/thanks"}'
+                db.all_rows(conn, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                                  "WHERE datname = %s AND pid <> pg_backend_pid()", (DB,))
+                return '{"action": "done", "result": "found it"}'
+
+            act._mock_step = cut_off
+            tid, _ = act.start(cfg, conn, "read the page", session_id=session)
+            act.wait(tid, timeout=40)
+            check("the task still ends, with its answer", db.one(
+                conn, "SELECT status, result FROM act_tasks WHERE id = %s", (tid,)),
+                ("done", "found it"))
+            check("the conversation still hears", sum(
+                "found it" in (t[1] or "") for t in chat.history(conn, session)), 1)
+        finally:
+            act._mock_step = real_mock
 
         # ------------------------------------------------- 6. the concurrency cap
         print("\nlimits")

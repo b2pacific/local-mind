@@ -127,6 +127,7 @@
   "gate_min_labels": 4,
   "audiences": {},
   "act_approval": "commits",
+  "act_confirm_task": true,
   "act_max_steps": 100,
   "act_wait_s": 2700,
   "act_action_timeout_s": 6
