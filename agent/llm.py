@@ -405,7 +405,10 @@ def json_object(cfg, prompt, schema, tag="call", mock=None, num_ctx=None, system
         if tools:
             got = _tool_call(cfg, system or SYSTEM_JSON, prompt + TOOL_NUDGE, tools,
                              num_ctx=num_ctx)
-            if got is not None and isinstance(got[1], dict) and got[1]:
+            # A prompt that names other functions can get one of those called instead,
+            # and its arguments are not this object.
+            if got is not None and got[1] and all(k in got[1] for k in
+                                                  schema.get("required") or []):
                 return got[1]
     tries = cfg.get("json_retries", 2)
     for attempt in range(1, tries + 1):

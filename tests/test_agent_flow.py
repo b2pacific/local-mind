@@ -232,6 +232,23 @@ def main():
         finally:
             llm.json_object, tools.run_tool = real, real_run
         second = next(s["event_id"] for s in told["sources"] if s["n"] == 2)
+        rounds, prompts = [], []
+
+        def again(_cfg, prompt, *_a, **_k):
+            rounds.append(1)
+            prompts.append(prompt)
+            return {"tool": "recent_messages", "args": {"limit": 5 + len(rounds)}}
+
+        llm.json_object = again
+        try:
+            told_again = reason.converse(cfg, conn, "what is new?", max_steps=4)
+        finally:
+            llm.json_object = real
+        check("the same call again ends the looking",
+              ([s["tool"] for s in told_again["steps"]], len(rounds)),
+              (["recent_messages"], 2))
+        check("it knows what day it is",
+              db.scalar(conn, "SELECT now()").strftime("%Y-%m-%d") in prompts[0], True)
         check("read_thread opens the excerpt it was given",
               [e for e, _o in opened], [second, second, None])
         check("and says what it needs when there is no such excerpt",

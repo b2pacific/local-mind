@@ -108,7 +108,7 @@ check("norm_name/email-only", identity.norm_name("rahul@x.com"), "")
 # project carried on asking for JSON in a prompt that showed the model `{{` to copy,
 # so the failures looked like a weak model rather than two things to fix.
 import io as _io, json as _json, pathlib as _pathlib, urllib.error as _urlerr
-from agent import act, llm
+from agent import act, llm, reason, tools
 
 FAKE = dict(backend="ollama", base_url="http://localhost:11434", model="m",
             temperature=0.3, num_ctx=8192, max_output_tokens=2048,
@@ -205,6 +205,44 @@ check("json_object/one-tool-named-answer", _sent["tool"], llm.JSON_TOOL)
 # Without being told to call it, this model answers in fenced prose and the tool is
 # ignored - measured, not guessed. The line is the fix, so the line is pinned.
 check("json_object/says-to-call-it", llm.TOOL_NUDGE in _sent["prompt"], True)
+
+# A prompt that names other functions can get one of those called. Its arguments are not
+# the object that was asked for, and were once taken for it.
+_real_chat, llm.chat = llm.chat, lambda *_a, **_k: '{"facts": ["asked again"]}'
+check("json_object/another-function-is-not-an-answer", _json_object_through_tools(
+    {"type": "object", "properties": {"facts": {"type": "array"}}, "required": ["facts"]},
+    _ollama([{"function": {"name": "recent_messages", "arguments": {"days": 1}}}])),
+    {"facts": ["asked again"]})
+llm.chat = _real_chat
+
+
+# --- the chat's own tools, called by name ---
+def _next(name, arguments):
+    real, llm.TOOLS_OK = llm._post, True
+
+    def fake(url, body, timeout):
+        _sent.update(prompt=body["messages"][-1]["content"],
+                     names=[t["function"]["name"] for t in body["tools"]])
+        return _ollama([{"function": {"name": name, "arguments": arguments}}])
+    llm._post = fake
+    try:
+        return reason._next_step(dict(FAKE, ask_num_ctx=100), reason.STEP_PROMPT, [], "q")
+    finally:
+        llm._post = real
+
+
+check("step/the-tool-called-is-the-tool-used", _next("recent_messages", {"days": 1}),
+      {"tool": "recent_messages", "args": {"days": 1}, "answer": ""})
+check("step/answering-is-one-of-them", _next("answer", {"answer": "Hello."}),
+      {"tool": "answer", "args": {}, "answer": "Hello."})
+check("step/every-tool-is-offered", _sent["names"], sorted(tools.TOOLS) + ["answer"])
+check("step/no-slot-left-open", [x for x in ("{TOOLS}", "{HOW}") if x in _sent["prompt"]],
+      [])
+check("step/what-each-one-needs", {f["function"]["name"]: f["function"]["parameters"][
+    "required"] for f in tools.functions() if f["function"]["name"] in (
+        "search_archive", "open_commitments", "read_thread", "browse")},
+      {"search_archive": ["query"], "open_commitments": [], "read_thread": ["excerpt"],
+       "browse": ["task"]})
 
 # A schema that is not an object cannot be a tool's arguments; that caller keeps the
 # prompt-only path instead of losing its answer.
