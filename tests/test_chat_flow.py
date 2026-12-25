@@ -390,6 +390,93 @@ def as_it_happens(cfg, conn, root):
         cur.execute("DELETE FROM commitments WHERE id = %s", (cid,))
 
 
+def reading_and_tidying(cfg, conn, root):
+    """What a citation opens, and conversations found, renamed and deleted."""
+    print("\ncitations and conversations")
+    start = datetime(2025, 5, 1, 9, tzinfo=timezone.utc)
+    ingest.insert_many(conn, [{
+        "source": "whatsapp", "external_id": "talk%d" % i, "thread_id": "Talk",
+        "ts": start + timedelta(minutes=i), "sender": "Asha", "recipients": [],
+        "subject": None, "from_me": i % 2 == 1, "kind": "human",
+        "text": "<b>line %d</b>" % i, "raw": "{}"} for i in range(30)])
+    line = db.scalar(conn, "SELECT id FROM events WHERE external_id = 'talk15'")
+    mail = db.scalar(conn, "SELECT id FROM events WHERE source = 'gmail' LIMIT 1")
+    got = chat.message(cfg, conn, line)["messages"]
+    check("a chat line comes with what surrounds it",
+          ([m["text"] for m in got if m["cited"]], got[0]["text"], len(got)),
+          (["<b>line 15</b>"], "<b>line 9</b>", 18))
+    check("a mail comes alone, and in full", chat.message(cfg, conn, mail)["messages"][0][
+        "text"], db.scalar(conn, "SELECT text FROM events WHERE id = %s", (mail,)))
+    for bad in ("999999", "x", ""):
+        try:
+            get(root + "/api/message?id=" + bad)
+            check("no such message (%r)" % bad, "served", "refused")
+        except urllib.error.HTTPError as e:
+            check("no such message (%r)" % bad, e.code, 404)
+
+    keep, lose = chat.new_session(conn), chat.new_session(conn)
+    for sid, asked in ((keep, "the same question"), (lose, "the same question"),
+                       (lose, "only about zebras")):
+        chat.add_turn(conn, sid, "user", asked)
+        conn.execute("INSERT INTO agent_actions (kind, question) VALUES ('answer', %s)",
+                     (asked,))
+    chat.add_turn(conn, lose, "agent", "See [1, 7].",
+                  steps=[{"tool": "search_archive", "args": {}}],
+                  sources=[{"n": 1, "event_id": line, "ts": "2025-05-01 09:15",
+                            "source": "whatsapp", "sender": "Asha", "subject": ""}])
+    check("found by what was said, whatever the case",
+          [s["id"] for s in chat.sessions(conn, words="ZEBRAS")], [lose])
+    check("a wildcard is only a character", chat.sessions(conn, words="%z"), [])
+    check("a name cannot be blank", chat.rename(conn, lose, "  "), None)
+    task = act._new_task(conn, "web", "look up zebras", lose)
+    try:
+        post(root + "/api/forget", {"id": lose})
+        check("not while its browser task runs", "deleted", "refused")
+    except urllib.error.HTTPError as e:
+        check("not while its browser task runs", e.code, 409)
+    conn.execute("UPDATE act_tasks SET status = 'done' WHERE id = %s", (task,))
+
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            page = browser.new_page()
+            page.goto(root + "/")
+            page.wait_for_selector("#turns .cite")
+            check("only a number with a source can be pressed",
+                  page.locator("#turns .cite").all_inner_texts(), ["1"])
+            page.click("#turns .cite")
+            page.wait_for_selector("#original .cited")
+            check("it opens the message, as text",
+                  page.inner_text("#original .cited .text"), "<b>line 15</b>")
+            page.click("#original [data-close]")
+            page.click("#manage")
+            page.fill("#words", "zebras")
+            page.wait_for_function(
+                "document.querySelectorAll('#convs .conv').length === 1")
+            answers = ["Zebra facts", None]
+            page.on("dialog", lambda d: d.accept(answers.pop(0) or ""))
+            page.click("[data-do=rename]")
+            page.wait_for_selector("#convs >> text=Zebra facts")
+            check("renamed", db.scalar(conn, "SELECT title FROM chat_sessions "
+                                             "WHERE id = %s", (lose,)), "Zebra facts")
+            page.click("[data-do=forget]")
+            page.wait_for_selector("#convs >> text=Nothing found")
+            check("deleting the open one moves to the latest left",
+                  page.evaluate("session"), chat.latest_session(conn))
+        finally:
+            browser.close()
+    check("nothing of it is kept", [db.scalar(conn, q) for q in (
+        "SELECT count(*) FROM chat_turns WHERE text LIKE '%%zebras%%'",
+        "SELECT count(*) FROM agent_actions WHERE question LIKE '%%zebras%%'",
+        "SELECT count(*) FROM act_tasks WHERE task LIKE '%%zebras%%'")], [0, 0, 0])
+    check("what another conversation also asked is", db.scalar(
+        conn, "SELECT count(*) FROM agent_actions WHERE question = 'the same question'"),
+        2)
+    chat.forget(conn, keep)
+    conn.execute("DELETE FROM events WHERE thread_id = 'Talk'")
+
+
 def starting_over(cfg, conn):
     """reset --derived: everything learned goes, everything said stays."""
     args = cli.build_parser().parse_args(["reset", "--derived", "--yes"])
@@ -826,6 +913,7 @@ def main():
         leftovers(cfg, conn)
         the_page(conn, root)
         as_it_happens(cfg, conn, root)
+        reading_and_tidying(cfg, conn, root)
         starting_over(cfg, conn)
 
         # ------------------------------------------ it never leaves this machine

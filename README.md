@@ -315,7 +315,9 @@ size, the fitted cut-off, your verdict count and whether the scheduler is on.
 
 Answers appear as they are written (on Ollama; with `backend: openai` they arrive whole),
 and closing the page does not lose one: it is stored when it is finished. The menu in the
-header goes back to an earlier conversation.
+header goes back to an earlier conversation, and **all…** beside it searches, renames and
+deletes them. Deleting one also removes its questions from the action log, and any verdicts
+you gave the gate in it. Click a citation, `[1]`, to read the message it came from.
 
 Four things about how it is built:
 
@@ -336,7 +338,7 @@ Four things about how it is built:
 - **It can act, within a fence.** It records verdicts on escalations, closes a commitment
   when you say so, and runs a pass
   that was going to run anyway, one at a time, in a background thread. It cannot write
-  to the event log, cannot delete, and cannot send mail — the Gmail scope is read-only
+  to the event log, cannot delete anything but your own conversations, and cannot send mail — the Gmail scope is read-only
   and `test_local_only.py` asserts it stays that way. A verdict can be changed, so a
   misclick is not permanent.
 
