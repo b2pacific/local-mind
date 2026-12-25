@@ -9,6 +9,7 @@ CONFIG_PATH = Path("config.json")
 DEFAULTS = {
     # storage
     "db_url": "postgresql://agent:agent@localhost:5433/personal_agent",
+    "timezone": "",             # "" -> this machine's. Or a name, like "Asia/Kolkata"
     "work_dir": "work",
     "exports_dir": "exports",
     # local model server

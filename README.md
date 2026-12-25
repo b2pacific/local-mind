@@ -98,7 +98,8 @@ colima start                   # once per reboot
 Homebrew Postgres works instead of Docker — `brew install postgresql@17 pgvector`,
 `createdb personal_agent`, then `"db_url": "postgresql:///personal_agent"`.
 
-`db-init` is safe to re-run; it adds anything missing.
+`db-init` is safe to re-run; it adds anything missing. Run it after updating: it also
+repairs facts that were closed out of date order and chat times that were stored as UTC.
 
 ### Authorize Gmail (once)
 
@@ -151,7 +152,8 @@ The scheduler runs ten passes, each on its own clock (seconds, in `config.json`)
 Gmail is polled rather than pushed. The incremental path is `history.list` against a
 stored `historyId`, which returns an empty list when nothing has arrived and costs a
 rounding error against the daily quota — so a one-minute `sync` is cheap, and no pass
-does model work when there is nothing new. True push needs Cloud Pub/Sub, which is
+does model work when there is nothing new. `gmail_query` and `gmail_since` hold for new mail
+as well as for the first sync, and drafts are not archived until they are sent. True push needs Cloud Pub/Sub, which is
 worth its gRPC dependency and service-account key only once something acts on mail the
 moment it lands; today the agent only reads.
 
@@ -688,7 +690,9 @@ leaves it to the agent's next pass, which is faster if you are importing a lot a
 
 Put WhatsApp exports (⋮ → Export chat → **Without media**) as `.txt` or `.zip` in
 `./exports/`. Both the iOS and Android formats are handled, along with multi-line
-messages and DMY/MDY dates (auto-detected; `date_order` forces one). Media, deleted
+messages and DMY/MDY dates (auto-detected; `date_order` forces one). Export a chat again
+whenever you like: a file is matched to a chat by the messages in it, so `Rahul (1).txt`
+joins `Rahul` if it is the same conversation and stays apart if it is another Rahul. Media, deleted
 messages, system notices and link-only messages are dropped.
 
 Chat is **not** indexed for search by default (`index_sources` is `["gmail"]`): one chat
@@ -743,6 +747,7 @@ you leave out uses the default. Start from the template: `cp config.example.json
 | `model` / `embed_model` | `qwen3.5:4b` / `nomic-embed-text` | |
 | `embed_dim` | `768` | must match `embed_model`; `index` refuses to run if it doesn't |
 | `my_name` / `my_emails` / `my_sender_names` | | who you are; `gmail-auth` fills `my_emails` |
+| `timezone` | `""` | `""` means this machine's; or a name such as `Asia/Kolkata`. Decides what hour a message arrived and where a day ends |
 | `gmail_query` / `gmail_since` | `""` | any Gmail search string; `--days N` overrides |
 | `index_sources` / `index_kinds` | `["gmail"]` / `["human","transactional"]` | |
 | `chunk_chars` / `chunk_overlap` | `1200` / `150` | characters, not tokens |

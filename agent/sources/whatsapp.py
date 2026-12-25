@@ -122,18 +122,18 @@ def exports(cfg):
 
 
 def read_all(cfg):
-    """Every export in exports_dir, as (chat name, [messages]) pairs."""
+    """Every export in exports_dir, as (chat name, [messages]) pairs.
+
+    Two files can carry one name. Whether they are the same chat exported twice or two
+    people called the same is a question about their messages, answered in ingest.py.
+    """
     me_names = {n.strip().lower() for n in (cfg.get("my_sender_names") or [])}
-    seen, out = set(), []
+    out = []
     for path in exports(cfg):
         name, lines = read_export(path)
         if not lines:
             print("  skipping %s: no chat text found" % path.name)
             continue
-        base, i = name, 2
-        while name in seen:
-            name, i = "%s (%d)" % (base, i), i + 1
-        seen.add(name)
         msgs = parse_chat(lines, detect_order(lines, cfg.get("date_order")), me_names)
         out.append((name, msgs))
     return out
