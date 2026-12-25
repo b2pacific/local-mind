@@ -36,6 +36,8 @@ import threading
 import time
 from datetime import datetime, timezone
 
+import psycopg
+
 from . import db, llm
 from .config import Unavailable, log
 from .drivers import web
@@ -316,6 +318,8 @@ class Task:
         self.note = ""
 
 
+RECORD_WAIT_S = 120         # how long a finished task waits for the database
+
 TASKS = {}
 _LOCK = threading.Lock()
 
@@ -524,9 +528,15 @@ def _wait_for_approval(cfg, conn, task, proposal_id):
     return ended
 
 
-def _execute(browser, step, snap):
-    """Carry out one decided action. Returns its outcome line."""
+def _execute(browser, step, snap, approved=True):
+    """Carry out one decided action. Returns its outcome line.
+
+    One that was not approved may still not submit a form: see Browser.holding.
+    """
     action = step["action"]
+    if not approved and action in ("click", "type", "press"):
+        with browser.holding():
+            return _execute(browser, step, snap)
     if action == "goto":
         return browser.goto(step.get("url") or "")
     if action == "click":
@@ -616,6 +626,41 @@ def _effect(before, after, outcome):
     return "%s, and the page changed without leaving %s" % (outcome, after.url)
 
 
+def _ask_first(cfg, conn, task, step, snap, element, why):
+    """Put one action in front of a person. Returns (verdict, the question)."""
+    question = "May I %s on %s?" % (_describe(step["action"], element, step), snap.url)
+    proposal_id = _propose(conn, task.id, question, {
+        "action": step["action"], "url": snap.url, "why": why,
+        "element": element or {}, "text": step["text"], "thought": step["thought"],
+    })
+    log(cfg, "act task %d waiting on approval: %s" % (task.id, question))
+    return _wait_for_approval(cfg, conn, task, proposal_id), question
+
+
+def _record(cfg, conn, task, status, result, steps):
+    """Write down how it ended, waiting for the database if that is what ended it.
+
+    Otherwise a restart of Postgres costs minutes of browsing, and leaves a task on the
+    page that says it is running for good.
+    """
+    deadline = time.time() + RECORD_WAIT_S
+    while True:
+        try:
+            if conn is None or conn.closed:
+                conn = db.connect(cfg)
+            with conn.transaction():
+                _finish(conn, task.id, status, result, steps)
+                _post_back(cfg, conn, task, status, result)
+            conn.close()
+            return True
+        except Exception as e:                              # noqa: BLE001
+            if time.time() > deadline or task.cancel.is_set():
+                # act.recover closes it when the agent next starts.
+                log(cfg, "act task %d: could not record how it ended: %s" % (task.id, e))
+                return False
+            time.sleep(2)
+
+
 def _ask_to_browse(cfg, conn, task):
     """Show a task to a person before any of it reaches a website.
 
@@ -633,12 +678,13 @@ def _ask_to_browse(cfg, conn, task):
 
 def _run(cfg, task, driver_name="web"):
     """The task, start to finish, on its own connection and its own browser."""
-    conn = db.connect(cfg)
+    conn = None
     model_cfg = dict(cfg, model=(cfg.get("act_model") or cfg["model"]))
     browser, steps, status, result = None, [], "failed", ""
     garbled = 0
     try:
-        if task.confirm and (cfg.get("act_approval") or "commits").lower() != "none":
+        conn = db.connect(cfg)
+        if task.confirm and cfg["act_confirm_task"]:
             verdict = _ask_to_browse(cfg, conn, task)
             if verdict == "cancelled":
                 status, result = "cancelled", "the task was cancelled."
@@ -734,35 +780,40 @@ def _run(cfg, task, driver_name="web"):
             ask, why = needs_approval(cfg, action, element,
                                       submit=(step["submit"] if action == "type"
                                               else step["key"]))
+            verdict = question = None
             if ask:
-                question = "May I %s on %s?" % (
-                    _describe(action, element, step), snap.url)
-                proposal_id = _propose(conn, task.id, question, {
-                    "action": action, "url": snap.url, "why": why,
-                    "element": element or {}, "text": step["text"],
-                    "thought": step["thought"],
-                })
-                log(cfg, "act task %d waiting on approval: %s" % (task.id, question))
-                verdict = _wait_for_approval(cfg, conn, task, proposal_id)
-                if verdict != "approved":
-                    step["outcome"] = "not approved (%s), so it was not done" % verdict
-                    steps.append(step)
-                    status = "refused" if verdict in ("rejected", "timeout") \
-                        else "cancelled"
-                    result = ("I stopped because you did not approve: %s"
-                              % question) if verdict != "cancelled" \
-                        else "the task was cancelled."
-                    break
-
-            try:
-                _recheck(cfg, browser, step, snap, element, approved=ask)
-                outcome = _execute(browser, step, snap)
-            except web.Blocked as e:
-                outcome = "refused: %s" % e
-            except Exception as e:                          # noqa: BLE001
-                # A failed action is an observation, the same way a failed tool is in
-                # reason.py: the model gets to try another way.
-                outcome = "that did not work: %s" % str(e).split("\n")[0][:200]
+                verdict, question = _ask_first(cfg, conn, task, step, snap, element, why)
+            if verdict in (None, "approved"):
+                free = (cfg.get("act_approval") or "commits").lower() == "none"
+                try:
+                    _recheck(cfg, browser, step, snap, element, approved=ask)
+                    try:
+                        outcome = _execute(browser, step, snap, approved=ask or free)
+                    except web.Held as e:
+                        # It looked harmless and was not. Now it is asked about, and
+                        # done again only if the answer is yes.
+                        verdict, question = _ask_first(cfg, conn, task, step, snap,
+                                                       element, str(e))
+                        if verdict == "approved":
+                            _recheck(cfg, browser, step, snap, element, approved=True)
+                            outcome = _execute(browser, step, snap)
+                except web.Blocked as e:
+                    outcome = "refused: %s" % e
+                except psycopg.Error:
+                    raise                   # not something the page did
+                except Exception as e:                      # noqa: BLE001
+                    # A failed action is an observation, the same way a failed tool is
+                    # in reason.py: the model gets to try another way.
+                    outcome = "that did not work: %s" % str(e).split("\n")[0][:200]
+            if verdict not in (None, "approved"):
+                step["outcome"] = "not approved (%s), so it was not done" % verdict
+                steps.append(step)
+                status = "refused" if verdict in ("rejected", "timeout") \
+                    else "cancelled"
+                result = ("I stopped because you did not approve: %s"
+                          % question) if verdict != "cancelled" \
+                    else "the task was cancelled."
+                break
             before, snap = snap, browser.snapshot()
             step["outcome"] = _effect(before, snap, outcome)
             steps.append(step)
@@ -784,10 +835,8 @@ def _run(cfg, task, driver_name="web"):
         if browser:
             browser.close()
         try:
-            _finish(conn, task.id, status, result, steps)
-            _post_back(cfg, conn, task, status, result)
+            _record(cfg, conn, task, status, result, steps)
         finally:
-            conn.close()
             _forget(task.id)
     return status, result
 
@@ -883,8 +932,12 @@ def join(cfg, conn, task_id):
     poll = float(cfg["act_poll_s"])
     deadline = time.time() + budget
     while time.time() < deadline:
-        status = db.scalar(conn, "SELECT status FROM act_tasks WHERE id = %s",
-                           (int(task_id),))
+        try:
+            status = db.scalar(conn, "SELECT status FROM act_tasks WHERE id = %s",
+                               (int(task_id),))
+        except Exception:
+            task.joined.clear()         # nobody is waiting now, so it speaks for itself
+            raise
         if status in ("done", "failed", "refused", "cancelled"):
             return _observation(conn, task_id)
         if status == "waiting":

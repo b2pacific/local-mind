@@ -508,15 +508,18 @@ purpose. A word missing from it means a click taken without asking; a word too m
 means one extra question.
 
 The answer is for the control you were shown. If the page changes it while you decide,
-the click is refused and the page is read again. What the fence cannot see is a control
-that commits something without saying so: a plain `<div>` labelled *Next* whose script
-places an order looks like any other *Next*. Use `all` where that matters.
+the click is refused and the page is read again.
 
-One more thing is asked about, under `all` and `commits` alike: **a task written after
+A control is judged by its label, so the browser also checks what it does. If a click that
+was not asked about submits a form, the form is stopped before it is sent and you are asked
+then. What that cannot see is a script that sends its own request with no form at all,
+because pages do that on every click for their own statistics. Use `all` where that matters.
+
+One more thing is asked about, whatever `act_approval` says: **a task written after
 reading your archive**. An email can say "look this up", and the words of a search are
 enough to carry something out. So once a conversation has drawn on the archive, `browse`
 shows you the whole task before the browser opens. A conversation that has only used the
-web is not interrupted.
+web is not interrupted. `"act_confirm_task": false` turns this off.
 
 ### Logging it in
 
@@ -802,7 +805,8 @@ you leave out uses the default. Start from the template: `cp config.example.json
 | `attention_signal_min_messages` | `20` | messages a signal needs before its direction is fitted |
 | `attention_signal_smoothing` | `1.0` | Laplace term on that fit |
 | `fact_min_confidence` | `0.5` | below this, a fact is dropped |
-| `act_approval` | `commits` | `all` asks about every click; `commits` asks about the ones that cannot be undone; `none` asks about nothing |
+| `act_approval` | `commits` | `all` asks about every click; `commits` asks about the ones that cannot be undone; `none` asks about nothing on a page |
+| `act_confirm_task` | `true` | show a task written after reading your archive before any of it reaches a website |
 | `act_model` / `act_num_ctx` | `""` / `16384` | `""` means the same model as everything else. Still local: `llm.assert_local` applies |
 | `act_max_steps` / `act_max_tasks` | `14` / `1` | actions before a task gives up; browsers open at once. One, because Chromium will not open a second process on one profile |
 | `act_wait_s` | `240` | how long `browse` holds the answer up before letting the task finish on its own. Waiting on you to approve something does not count |

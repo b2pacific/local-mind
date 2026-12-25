@@ -148,6 +148,7 @@ DEFAULTS = {
     "act_nav_timeout_s": 30,
     "act_action_timeout_s": 15,
     "act_approval": "commits",   # all | commits | none; see act.py
+    "act_confirm_task": True,    # show a task written after reading the archive first
     # Where the browser starts when it does not know the site. It guessed domain names
     # before this existed and landed on a parking page full of adverts. This is the one
     # address the agent names on its own behalf; point it anywhere you prefer.

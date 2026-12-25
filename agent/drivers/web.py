@@ -29,6 +29,7 @@ element metadata this file produces, and it lives in `act.py` beside the approva
 asks for.
 """
 import re
+from contextlib import contextmanager
 from urllib.parse import urlparse
 
 from . import fence
@@ -188,6 +189,35 @@ TEXT_JS = r"""
 """
 
 
+# Runs in every page before its own scripts. While armed, no form is submitted by any
+# route a click can take: a submit event, or a script calling submit() itself.
+HOLD_JS = r"""
+(() => {
+  let armed = false, held = false;
+  const real = HTMLFormElement.prototype.submit;
+  HTMLFormElement.prototype.submit = function () {
+    if (armed) { held = true; return; }
+    return real.call(this);
+  };
+  window.addEventListener('submit', (ev) => {
+    if (!armed) return;
+    held = true;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+  }, true);
+  Object.defineProperty(window, '__agentHold', {value: (on) => {
+    const was = held;
+    armed = on; held = false;
+    return was;
+  }});
+})();
+"""
+
+
+class Held(Exception):
+    """An action nobody approved tried to submit a form. The form was not sent."""
+
+
 class Blocked(Exception):
     """A navigation the fence refused. Not an error in the loop: a refusal to report."""
 
@@ -324,6 +354,7 @@ class Browser:
                   "--disable-notifications",
                   "--no-default-browser-check",
                   "--no-first-run"])
+        self._ctx.add_init_script(HOLD_JS)
         self._ctx.set_default_timeout(float(self.cfg["act_action_timeout_s"]) * 1000)
         self.page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
         # A persistent profile reopens whatever it had open last time. One task works
@@ -403,6 +434,28 @@ class Browser:
             pass
 
     # ------------------------------------------------------------------ actions
+
+    @contextmanager
+    def holding(self):
+        """Do something that was not approved, and stop it if it submits a form.
+
+        A control is judged by what it says it is, and a <div> saying "Next" can be
+        wired to a form all the same. Raises Held when one was.
+        """
+        page = self.page
+
+        def hold(on):
+            try:
+                return bool(page.evaluate("on => window.__agentHold(on)", on))
+            except Exception:                               # noqa: BLE001
+                return False            # it navigated or closed; nothing is held there
+        hold(True)
+        try:
+            yield
+        finally:
+            held = hold(False)
+        if held:
+            raise Held("it submits a form, though nothing about it says so")
 
     def goto(self, url):
         target = check_url(url)
