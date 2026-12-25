@@ -39,7 +39,7 @@ DEFAULTS = {
     # chat exports
     "date_order": "auto",       # auto | dmy | mdy
     # indexing
-    "index_sources": ["gmail"],
+    "index_sources": ["gmail", "whatsapp"],
     "index_kinds": ["human", "transactional"],
     "chunk_chars": 1200,
     "chunk_overlap": 150,
@@ -62,6 +62,7 @@ DEFAULTS = {
     # the reasoning loop
     "agent_max_steps": 4,       # tool calls before the agent must answer
     "agent_tool_top_k": 8,      # excerpts one search_archive call returns
+    "agent_tool_summaries": 2,  # thread and day summaries it returns beside them
     # segments: the unit the persona is learned from, from any source
     "segment_sources": ["gmail", "whatsapp"],
     "segment_gap_hours": 6,          # a longer silence ends a conversation

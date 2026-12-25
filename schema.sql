@@ -180,6 +180,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS episodes_thread_key ON episodes (kind, thread_
 CREATE UNIQUE INDEX IF NOT EXISTS episodes_day_key ON episodes (kind, period_start)
     WHERE thread_id IS NULL;
 
+-- Summaries are searched beside the messages. NULL means written or rewritten since it
+-- was last embedded. No vector index: there are hundreds of these, not millions.
+ALTER TABLE episodes ADD COLUMN IF NOT EXISTS embedding VECTOR({EMBED_DIM});
+ALTER TABLE episodes ADD COLUMN IF NOT EXISTS fts TSVECTOR
+    GENERATED ALWAYS AS (to_tsvector('english', summary)) STORED;
+
 CREATE TABLE IF NOT EXISTS episode_events (
     episode_id BIGINT NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
     event_id   BIGINT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
