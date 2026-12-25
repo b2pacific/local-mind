@@ -1,4 +1,4 @@
 psycopg[binary]>=3.1
 google-api-python-client>=2.100
 google-auth-oauthlib>=1.2
-playwright==1.60.0     # 1.61+ needs Python 3.10; this venv is 3.9
+playwright==1.66.1     # after changing this: python -m playwright install chromium
