@@ -30,7 +30,7 @@ import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from . import act, daemon, db, gate, identity, reason
 from .config import die, log
@@ -84,6 +84,14 @@ def _with_turn_ids(rows):
     return out
 
 
+def archive_seen(conn, session_id):
+    """Whether any answer in this conversation drew on the archive."""
+    return bool(db.scalar(
+        conn, "SELECT EXISTS (SELECT 1 FROM chat_turns t, "
+              "    jsonb_array_elements(t.steps) s "
+              "WHERE t.session_id = %s AND s->>'tool' <> 'browse')", (session_id,)))
+
+
 def turn(cfg, conn, session_id, message, on_step=None):
     """One exchange, and the outcome the gate learns from.
 
@@ -109,7 +117,7 @@ def turn(cfg, conn, session_id, message, on_step=None):
 
     probe = {}
     result = reason.converse(cfg, conn, message, history=prior, search=want,
-                             probe=probe)
+                             probe=probe, archive_seen=archive_seen(conn, session_id))
     add_turn(conn, session_id, "agent", result["text"], result["steps"],
              result["sources"])
 
@@ -299,6 +307,37 @@ class Passes:
 
 # ------------------------------------------------------------------ the server
 
+def foreign(headers, bound, post=False):
+    """Why this request did not come from the page itself, or None if it did.
+
+    Loopback keeps other machines out, not other websites: any page open in any browser
+    here can address this port. Host gives away a hostname that was pointed at loopback
+    to read the archive, and Origin a page elsewhere that is posting to it.
+    """
+    host = headers.get("Host") or ""
+    try:
+        name = (urlsplit("//" + host).hostname or "").rstrip(".")
+    except ValueError:
+        name = ""
+    if name != "localhost":
+        try:
+            address = ipaddress.ip_address(name)
+        except ValueError:
+            return "this page is only served by address, not as %r" % host[:80]
+        if ipaddress.ip_address(bound).is_loopback and not address.is_loopback:
+            return "this page is only served on this machine"
+    if not post:
+        return None
+    origin = headers.get("Origin")
+    if origin is not None and origin != "http://" + host:
+        return "that request came from another site"
+    # A form can post across sites without asking; it cannot send this type.
+    if (headers.get("Content-Type") or "").split(";")[0].strip().lower() \
+            != "application/json":
+        return "requests here are application/json"
+    return None
+
+
 def handler(cfg, passes, agent=None):
     class Handler(BaseHTTPRequestHandler):
         server_version = "personal-agent"
@@ -334,7 +373,16 @@ def handler(cfg, passes, agent=None):
             except json.JSONDecodeError:
                 return {}
 
+        def _refused(self, post=False):
+            why = foreign(self.headers, self.server.server_address[0], post)
+            if why:
+                self.close_connection = True        # its body was never read
+                self._send({"error": why}, 403)
+            return bool(why)
+
         def do_GET(self):
+            if self._refused():
+                return None
             path = urlparse(self.path).path
             if path in ("/", "/index.html"):
                 if not PAGE.exists():
@@ -367,6 +415,8 @@ def handler(cfg, passes, agent=None):
                 conn.close()
 
         def do_POST(self):
+            if self._refused(post=True):
+                return None
             path = urlparse(self.path).path
             data = self._read_json()
             conn = self._conn()

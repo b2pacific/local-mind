@@ -234,7 +234,7 @@ def _reply(cfg, name, question, history_block, fallback=""):
 
 def _solve(cfg, conn, question, entity_id=None, since=None, until=None,
            max_steps=None, history=None, on_step=None, search=None,
-           probe=None):
+           probe=None, archive_seen=False):
     """Drive the tool loop and write the answer. Returns (text, steps, citations).
 
     Prints nothing: `answer` wraps this for the command line and `chat.py` wraps it for
@@ -325,8 +325,14 @@ def _solve(cfg, conn, question, entity_id=None, since=None, until=None,
             on_step(tool, args)
         if probe is not None and tool == "search_archive":
             args = dict(args, _out=probe)
+        call = args
+        if tool == "browse":
+            # What the archive says can choose the words of a task, and those words go
+            # to a website. Once any of it has been read here, a person sees them first.
+            read = archive_seen or any(done != "browse" for done, _a, _o in steps)
+            call = dict(args, _confirm=read)
         steps.append((tool, args,
-                      tools.run_tool(cfg, conn, tool, args, cites.cite)))
+                      tools.run_tool(cfg, conn, tool, call, cites.cite)))
 
     if not steps:
         steps = _fallback(cfg, conn, question, cites)
@@ -359,12 +365,15 @@ def _log(conn, question, text, cites, steps):
 
 
 def converse(cfg, conn, question, history=None, max_steps=None, search=None,
-             probe=None):
-    """One turn of a chat. Same loop, structured result, nothing printed."""
+             probe=None, archive_seen=False):
+    """One turn of a chat. Same loop, structured result, nothing printed.
+
+    `archive_seen` says an earlier turn in `history` already drew on the archive.
+    """
     trace = []
     text, steps, cites = _solve(
         cfg, conn, question, max_steps=max_steps, history=history, search=search,
-        probe=probe,
+        probe=probe, archive_seen=archive_seen,
         on_step=lambda tool, args: trace.append(
             {"tool": tool, "args": {k: v for k, v in args.items()
                                     if not k.startswith("_")}}))
