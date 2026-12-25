@@ -127,8 +127,23 @@ def _fmt_stats(s):
     return line
 
 
-def _ollama_stream(cfg, body):
-    """Stream from Ollama so progress is visible while the model works."""
+def _visible(text):
+    """What can be shown of a reply still being written: no thinking, open or closed."""
+    text = strip_think(text)
+    start = text.find("<think>")
+    if start != -1:
+        return text[:start].rstrip()
+    for n in range(len("<think>") - 1, 0, -1):
+        if text.endswith("<think>"[:n]):
+            return text[:-n].rstrip()
+    return text
+
+
+def _ollama_stream(cfg, body, on_text=None):
+    """Stream from Ollama so progress is visible while the model works.
+
+    on_text is given everything written so far, a few times a second.
+    """
     global LAST_STATS
     req = urllib.request.Request(
         cfg["base_url"].rstrip("/") + "/api/chat",
@@ -150,7 +165,7 @@ def _ollama_stream(cfg, body):
 
     if not _quiet():
         threading.Thread(target=heartbeat, daemon=True).start()
-    parts, final = [], {}
+    parts, final, due = [], {}, 0
     try:
         with _DIRECT.open(req, timeout=cfg["request_timeout_s"]) as r:
             for line in r:
@@ -165,6 +180,9 @@ def _ollama_stream(cfg, body):
                 if msg.get("content"):
                     st["content"] += 1
                     parts.append(msg["content"])
+                    if on_text and time.time() >= due:
+                        on_text(_visible("".join(parts)))
+                        due = time.time() + 0.1
                 if st["first"] is None and (msg.get("thinking") or msg.get("content")):
                     st["first"] = time.time() - start
                 if ch.get("done"):
@@ -178,12 +196,19 @@ def _ollama_stream(cfg, body):
     return "".join(parts)
 
 
-def chat(cfg, system, user, schema=None, num_ctx=None, temperature=None, mock=None):
-    """One turn. `schema` asks the server to constrain the reply to that JSON shape."""
+def chat(cfg, system, user, schema=None, num_ctx=None, temperature=None, mock=None,
+         on_text=None):
+    """One turn. `schema` asks the server to constrain the reply to that JSON shape.
+
+    `on_text` sees the reply as it is written, on Ollama. Elsewhere it arrives whole.
+    """
     global SCHEMA_OK
     backend = cfg["backend"]
     if backend == "mock":
-        return mock() if mock else ""
+        out = mock() if mock else ""
+        if on_text:
+            on_text(out)
+        return out
     msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     base = cfg["base_url"].rstrip("/")
     assert_local(base)
@@ -199,7 +224,7 @@ def chat(cfg, system, user, schema=None, num_ctx=None, temperature=None, mock=No
                 body["format"] = schema
             if cfg.get("ollama_think") is not None:
                 body["think"] = cfg["ollama_think"]
-            return _ollama_stream(cfg, body)
+            return _ollama_stream(cfg, body, on_text)
         if backend == "openai":
             t0 = time.time()
             body = {"model": cfg["model"], "messages": msgs, "temperature": temp,
@@ -222,7 +247,7 @@ def chat(cfg, system, user, schema=None, num_ctx=None, temperature=None, mock=No
             print("      this server cannot constrain output to a schema; relying on "
                   "the prompt for JSON instead (replies are still validated)")
             return chat(cfg, system, user, schema=schema, num_ctx=num_ctx,
-                        temperature=temperature, mock=mock)
+                        temperature=temperature, mock=mock, on_text=on_text)
         raise Unavailable("model server returned %s: %s" % (e.code, detail))
     except urllib.error.URLError as e:
         if isinstance(e.reason, (TimeoutError, socket.timeout)):

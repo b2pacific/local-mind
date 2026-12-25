@@ -377,6 +377,104 @@ def check_open(cfg, conn, limit=None):
     return found
 
 
+HEARD_PROMPT = """{NAME} wrote this just now:
+
+  {MESSAGE}
+
+Things that were promised earlier:
+
+{LIST}
+
+Fill in three things, in this order.
+"event": what the message says happened, in a few words, or "nothing" if it reports
+  nothing that has already happened (a question, a plan, a request, small talk).
+"when": "past" if the message says it has already happened, "not yet" if it is still to
+  come or has not been done, "none" if there is no event.
+"number": the promise that this event completes. The same thing, for the same person:
+  sending someone a different thing does not complete it. 0 if there is no such promise,
+  which is the usual case.
+
+JSON shape:
+{"event": "", "when": "none", "number": 0}"""
+
+HEARD_SCHEMA = {
+    "type": "object",
+    "properties": {"event": {"type": "string"},
+                   "when": {"type": "string", "enum": ["past", "not yet", "none"]},
+                   "number": {"type": "integer"}},
+    "required": ["event", "when", "number"],
+}
+
+# The first question finds the nearest promise, and "Nina got a new job" has a nearest
+# one too. Asked for a bare true or false here, a 4B model turned down most of the real
+# ones; naming the ways it could be something else is what made it tell them apart.
+TICK_PROMPT = """{NAME} is waiting to tick this off a list:
+
+  {WHAT}
+
+{NAME} now writes: "{MESSAGE}"
+
+Which is it?
+- "ticks it off": {NAME} is saying it has happened. Short or loose wording is fine, and
+  details may be left out.
+- "still to do": it has not happened yet, or {NAME} asks for something about it.
+- "another matter": the message is about a different act or a different thing, even if
+  the same person is in it.
+
+JSON shape:
+{"which": "another matter"}"""
+
+TICK_SCHEMA = {
+    "type": "object",
+    "properties": {"which": {"type": "string",
+                             "enum": ["ticks it off", "still to do", "another matter"]}},
+    "required": ["which"],
+}
+
+
+def heard(cfg, conn, message):
+    """The open commitment I just said is done, or None: (id, what, source event).
+
+    It closes nothing. My words are stored as the reason to ask, the way a quote from a
+    message is, because picking the wrong one would hide something still owed.
+    """
+    if message.rstrip().endswith("?"):
+        return None                         # asking, and it saves a model call
+    rows = db.all_rows(
+        conn, "SELECT c.id, c.direction, c.description, p.display_name, "
+              "       c.source_event_id FROM commitments c "
+              "LEFT JOIN entities p ON p.id = c.counterparty_entity_id "
+              "WHERE c.status = 'open' ORDER BY c.id DESC LIMIT 40")
+    if not rows:
+        return None
+    me = cfg.get("my_name") or "Me"
+    listed = ["%s promised %s: %s" % ((me, who or "someone", what) if way == "i_owe"
+                                      else (who or "Someone", me, what))
+              for _id, way, what, who, _src in rows]
+
+    def ask(prompt, schema, tag, **parts):
+        for key, value in dict(parts, NAME=me, MESSAGE=message[:1000]).items():
+            prompt = prompt.replace("{%s}" % key, value)
+        return llm.json_object(cfg, prompt, schema, tag=tag, system=SYSTEM,
+                               mock=lambda: "{}") or {}
+
+    found = ask(HEARD_PROMPT, HEARD_SCHEMA, "heard", LIST="\n".join(
+        "%d. %s" % (n, line) for n, line in enumerate(listed, 1)))
+    number = found.get("number")
+    if found.get("when") != "past" or not isinstance(number, int) \
+            or not 1 <= number <= len(rows):
+        return None
+    if ask(TICK_PROMPT, TICK_SCHEMA, "tick",
+           WHAT=listed[number - 1]).get("which") != "ticks it off":
+        return None
+    cid, _way, what, _who, source = rows[number - 1]
+    with conn.cursor() as cur:
+        cur.execute("UPDATE commitments SET suggested_quote = %s, "
+                    "    suggested_event_id = NULL WHERE id = %s AND status = 'open'",
+                    (" ".join(message.split())[:300], cid))
+    return cid, what, source
+
+
 # What I can say about one. "keep" turns down a suggestion and leaves it open.
 ANSWERS = {"done": "done", "dropped": "dropped", "open": "open", "keep": "open"}
 

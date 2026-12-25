@@ -59,6 +59,17 @@ def history(conn, session_id, limit=200):
         (session_id, limit))[::-1]
 
 
+def sessions(conn, limit=200):
+    """Conversations with something in them, the latest first."""
+    return [{"id": sid, "title": " ".join((title or "").split()) or "(untitled)",
+             "at": at.strftime("%d %b %Y")}
+            for sid, title, at in db.all_rows(
+                conn, "SELECT s.id, s.title, s.updated_at FROM chat_sessions s "
+                      "WHERE EXISTS (SELECT 1 FROM chat_turns t "
+                      "              WHERE t.session_id = s.id) "
+                      "ORDER BY s.updated_at DESC, s.id DESC LIMIT %s", (limit,))]
+
+
 def last_turn(conn, session_id):
     """The newest turn's id, so the page can tell that something was added."""
     return db.scalar(conn, "SELECT max(id) FROM chat_turns WHERE session_id = %s",
@@ -114,13 +125,16 @@ def archive_seen(conn, session_id):
               "WHERE t.session_id = %s AND s->>'tool' <> 'browse')", (session_id,)))
 
 
-def turn(cfg, conn, session_id, message, on_step=None):
+def turn(cfg, conn, session_id, message, on_event=None):
     """One exchange, and the outcome the gate learns from.
 
     The gate is asked whether messages like this one have ever needed the archive. It
     answers True, False, or nothing at all — and nothing at all means search, which is
     what keeps novel messages being looked up and so keeps the labels coming.
+
+    `on_event` hears {"step": tool} and {"text": the answer so far} along the way.
     """
+    tell = on_event or (lambda event: None)
     turn_id = add_turn(conn, session_id, "user", message)
     # A `browse` task started by this turn posts its result back here when it finishes,
     # which can be minutes after this request is gone. See act.SESSION.
@@ -139,11 +153,14 @@ def turn(cfg, conn, session_id, message, on_step=None):
 
     probe = {}
     result = reason.converse(cfg, conn, message, history=prior, search=want,
-                             probe=probe, archive_seen=archive_seen(conn, session_id))
+                             probe=probe, archive_seen=archive_seen(conn, session_id),
+                             on_step=lambda tool: tell({"step": tool}),
+                             on_text=lambda text: tell({"text": text}))
     add_turn(conn, session_id, "agent", result["text"], result["steps"],
              result["sources"])
 
-    searched = any(step.get("tool") for step in result["steps"])
+    searched = any(step.get("tool") not in (None, "mark_done")
+                   for step in result["steps"])
     try:
         gate.record(conn, turn_id, vector, searched, len(result["sources"]),
                     probe.get("best_similarity"))
@@ -406,15 +423,47 @@ def handler(cfg, passes, agent=None):
         def _send(self, payload, status=200, ctype="application/json"):
             body = (payload if isinstance(payload, bytes)
                     else json.dumps(payload).encode("utf-8"))
+            self._head(status, ctype, len(body))
+            self.wfile.write(body)
+
+        def _head(self, status, ctype, length=None):
             self.send_response(status)
             self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
+            if length is None:
+                self.close_connection = True        # the end of it is the end
+                self.send_header("Connection", "close")
+            else:
+                self.send_header("Content-Length", str(length))
             # Nothing here should ever be cached or embedded anywhere else.
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
             self.end_headers()
-            self.wfile.write(body)
+
+        def _stream(self, work):
+            """One JSON object a line, as `work` tells of them, then done or error.
+
+            A page that goes away stops hearing. It does not stop the work: the answer
+            is stored, and is there when the page comes back.
+            """
+            self._head(200, "application/x-ndjson")
+            gone = False
+
+            def tell(event):
+                nonlocal gone
+                if gone:
+                    return
+                try:
+                    self.wfile.write(json.dumps(event).encode("utf-8") + b"\n")
+                    self.wfile.flush()
+                except OSError:
+                    gone = True
+
+            try:
+                last = {"done": work(tell)}
+            except (Exception, SystemExit) as e:            # noqa: BLE001
+                last = {"error": self._why(e)[1]}
+            tell(last)
 
         def _read_json(self):
             length = int(self.headers.get("Content-Length") or 0)
@@ -439,15 +488,21 @@ def handler(cfg, passes, agent=None):
             except (BrokenPipeError, ConnectionResetError):
                 self.close_connection = True            # the page went away
                 return None
-            except Unavailable as e:
-                status, why = 503, str(e)
-            except SystemExit:
-                status, why = 500, "the agent is not set up right; its log says how"
-            except Exception as e:                          # noqa: BLE001
-                status, why = 500, str(e) or e.__class__.__name__
-            log(cfg, "chat: request failed: %s" % why)
+            except (Exception, SystemExit) as e:            # noqa: BLE001
+                status, why = self._why(e)
             self.close_connection = True
             return self._send({"error": why}, status)
+
+        def _why(self, e):
+            """(status, what to tell the page) for something that went wrong."""
+            if isinstance(e, Unavailable):
+                status, why = 503, str(e)
+            elif isinstance(e, SystemExit):
+                status, why = 500, "the agent is not set up right; its log says how"
+            else:
+                status, why = 500, str(e) or e.__class__.__name__
+            log(cfg, "chat: request failed: %s" % why)
+            return status, why
 
         def do_GET(self):
             return self._answer(self._get)
@@ -470,6 +525,7 @@ def handler(cfg, passes, agent=None):
                     session_id = _session(conn, wanted)
                     return self._send({
                         "session": session_id,
+                        "sessions": sessions(conn),
                         "last": last_turn(conn, session_id),
                         "turns": _with_turn_ids(history(conn, session_id)),
                         "queue": queue(conn),
@@ -508,11 +564,15 @@ def handler(cfg, passes, agent=None):
                         return self._send({"error": "empty message"}, 400)
                     session_id = _session(conn, data.get("session"))
                     log(cfg, "chat: %s" % message[:120])
-                    result = turn(cfg, conn, session_id, message)
-                    return self._send({"session": session_id, **result,
-                                       "queue": queue(conn),
-                                       "act": act.state(conn),
-                                       "overview": overview(cfg, conn)})
+
+                    def exchange(tell=None):
+                        result = turn(cfg, conn, session_id, message, tell)
+                        return {"session": session_id, **result, "queue": queue(conn),
+                                "act": act.state(conn), "overview": overview(cfg, conn)}
+
+                    if data.get("stream"):
+                        return self._stream(exchange)
+                    return self._send(exchange())
                 if path == "/api/verdict":
                     total = verdict(conn, int(data.get("id") or 0),
                                     data.get("status"))

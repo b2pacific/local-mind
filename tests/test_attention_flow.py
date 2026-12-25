@@ -174,6 +174,33 @@ def main():
                               "JOIN events ev ON ev.id = af.event_id "
                               "WHERE ev.sender LIKE '%%shopone%%'"), True)
 
+        def stamps():
+            return dict(db.all_rows(conn, "SELECT event_id, xmin::text "
+                                          "FROM attention_features"))
+
+        was = stamps()
+        attention.run_features(cfg, conn)
+        check("measuring again writes nothing", stamps() == was, True)
+        mine = db.scalar(
+            conn, "SELECT ev.id FROM attention_features af JOIN events ev "
+                  "ON ev.id = af.event_id WHERE NOT af.engaged AND ev.source = 'gmail' "
+                  "ORDER BY ev.ts DESC LIMIT 1")
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO events (source, external_id, thread_id, ts, from_me, "
+                        "kind, text) SELECT source, 'late', thread_id, ts + interval "
+                        "'1 minute', TRUE, 'human', 'ok' FROM events WHERE id = %s",
+                        (mine,))
+        attention.run_features(cfg, conn)
+        check("a late reply is still noticed", db.scalar(
+            conn, "SELECT replied FROM attention_features WHERE event_id = %s", (mine,)),
+            True)
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM events WHERE external_id = 'late'")
+        attention.run_features(cfg, conn)
+        check("and so is one that is gone", db.scalar(
+            conn, "SELECT replied FROM attention_features WHERE event_id = %s", (mine,)),
+            False)
+
         # ------------------------------------- 2. the standard is derived, not typed
         attention.run_profile(cfg, conn)
         check("a profile was derived from both sides",
@@ -198,6 +225,15 @@ def main():
         cutoff = attention.run_train(cfg, conn)
         check("a cut-off was learned", cutoff, lambda c: c is not None and 0 < c < 1)
         w, b, mean, std, stored_cutoff = attention.weights(conn)
+        fitted_at = "SELECT updated_at FROM attention_weights WHERE name = 'attention'"
+        when = db.scalar(conn, fitted_at)
+        check("nothing new, nothing refitted",
+              (attention.run_train(cfg, conn), db.scalar(conn, fitted_at) == when),
+              (cutoff, True))
+        attention.run_train(dict(cfg, attention_l2=0.02), conn)
+        check("other settings are", db.scalar(conn, fitted_at) > when, True)
+        attention.run_train(cfg, conn)
+        check("and it lands in the same place", attention.weights(conn)[4], cutoff)
         check("weights were fitted for every sensor", len(w), lambda n: n >= 25)
         check("the fit found the behavioural signal on its own",
               max(abs(w.get(k, 0)) for k in

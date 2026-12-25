@@ -34,7 +34,11 @@
     background:var(--panel); color:var(--ink); border-radius:7px; cursor:pointer;
   }
   button:hover:not(:disabled){border-color:var(--accent); color:var(--accent)}
-  button:disabled{opacity:.45; cursor:default}
+  select{
+    font:inherit; font-size:13px; padding:4px 8px; border:1px solid var(--line);
+    background:var(--panel); color:var(--ink); border-radius:7px; max-width:260px;
+  }
+  button:disabled, select:disabled{opacity:.45; cursor:default}
   main{flex:1; display:flex; min-height:0}
   #thread{flex:1; overflow-y:auto; padding:18px 16px 8px; min-width:0}
   .wrap{max-width:720px; margin:0 auto}
@@ -113,6 +117,9 @@
   .owe .quote{font-size:12px; color:var(--warn); margin-bottom:7px;
               overflow-wrap:anywhere}
   .owe .acts{display:flex; gap:6px}
+  .finish{font-size:13px; margin-top:8px}
+  .finish > div{display:flex; gap:8px; align-items:baseline; margin-top:4px}
+  .finish button{font-size:12px; padding:2px 8px; flex:none}
   .owe .acts button{font-size:12px; padding:2px 8px}
   .closed{font-size:12px; color:var(--muted); display:flex; gap:7px;
           align-items:baseline; padding:3px 0}
@@ -145,6 +152,7 @@
   <span class="stat" id="stat">loading…</span>
   <span class="stat" id="sched"></span>
   <span class="spacer"></span>
+  <select id="past" title="Go back to an earlier conversation"></select>
   <button id="fresh" title="Start a new conversation">new conversation</button>
 </header>
 
@@ -199,14 +207,19 @@ function bubble(t){
   const el = document.createElement("div");
   el.className = "msg " + (t.role === "user" ? "user" : "agent");
   const steps = (t.steps || []).map(s => s.tool).join(" → ");
+  // Ones it was told are done, to be confirmed right here.
+  const finished = [...new Set((t.steps || []).filter(s => s.tool === "mark_done")
+    .map(s => Number((s.args || {}).commitment))
+    .filter(Boolean))];
   el.innerHTML =
     `<div class="who">${t.role === "user" ? "you" : "agent"}${
        t.at ? " · " + esc(t.at) : ""}</div>` +
     (steps ? `<div class="steps">${esc(steps)}</div>` : "") +
     `<div class="body">${esc(t.text)}</div>` +
+    (finished.length ? `<div class="finish" data-ids="${finished.join(" ")}"></div>` : "") +
     // Only on an answer that searched: whether the search was worth making is the one
     // thing the agent cannot work out for itself, so it is worth one click.
-    (t.role === "agent" && steps && t.turn
+    (t.role === "agent" && t.turn && (t.steps || []).some(s => s.tool !== "mark_done")
       ? `<div class="rate" data-turn="${t.turn}">
            <span>was the archive worth searching here?</span>
            <button data-needed="1">yes</button>
@@ -310,8 +323,22 @@ function drawDecisions(list){
     </div>`).join("");
 }
 
+let owed = [];
+
+function drawFinished(){
+  turns.querySelectorAll(".finish").forEach(box => {
+    const ids = box.dataset.ids.split(" ").map(Number);
+    box.innerHTML = owed.filter(o => ids.includes(o.id) && o.quote).map(o =>
+      `<div data-id="${o.id}"><button data-said="done">done</button>
+         <button data-said="keep">not yet</button><span>${esc(o.what)}</span></div>`
+    ).join("");
+  });
+}
+
 function drawCommitments(c){
   if (!c) return;
+  owed = c.open;
+  drawFinished();
   $("#chint").textContent = c.total > c.open.length
     ? `The first ${c.open.length} of ${c.total}. Only you can close one.`
     : c.total ? "Only you can close one." : "";
@@ -378,6 +405,38 @@ function drawPasses(names, state){
   else note.textContent = "";
 }
 
+const reading = {search_archive:"searching", read_thread:"reading the conversation",
+                 browse:"in the browser"};
+
+// Send a message and hear about it as it happens. Resolves to the finished turn.
+async function converse(body, onStep, onText){
+  const res = await fetch("/api/chat", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({...body, stream:true}),
+  });
+  if (!res.ok){
+    let data = {};
+    try { data = await res.json(); } catch {}
+    throw new Error(data.error || "the agent answered " + res.status);
+  }
+  const from = res.body.getReader(), decode = new TextDecoder();
+  let rest = "";
+  for (;;){
+    const {done, value} = await from.read();
+    rest += decode.decode(value, {stream:!done});
+    const lines = rest.split("\n");
+    rest = lines.pop();
+    for (const line of lines.filter(Boolean)){
+      const e = JSON.parse(line);
+      if (e.error) throw new Error(e.error);
+      if (e.done) return e.done;
+      if (e.step) onStep(e.step);
+      if (e.text) onText(e.text);
+    }
+    if (done) throw new Error("the agent stopped before it finished");
+  }
+}
+
 async function api(path, body){
   const res = await fetch(path, body ? {
     method:"POST", headers:{"Content-Type":"application/json"},
@@ -399,10 +458,37 @@ function drawTurns(s){
   shown = s.last;
 }
 
+let listed = "";
+function drawSessions(list){
+  if (!list) return;
+  const past = $("#past"), known = list.some(s => s.id === session);
+  const now = JSON.stringify([list, session]);
+  // Not under your hand while you are choosing from it.
+  if (now === listed || (document.activeElement === past && !past.disabled)) return;
+  listed = now;
+  past.innerHTML = (known ? "" : `<option value="">new conversation</option>`) +
+    list.map(s => `<option value="${s.id}">${esc(s.title)} · ${esc(s.at)}</option>`)
+      .join("");
+  past.value = known ? String(session) : "";
+}
+
+function setBusy(on){
+  busy = on;
+  for (const id of ["#send", "#past", "#fresh"]) $(id).disabled = on;
+}
+
+$("#past").addEventListener("change", async ev => {
+  if (!ev.target.value || busy) return;
+  session = Number(ev.target.value); shown = -1; listed = "";
+  ev.target.blur();
+  try { await refresh(); } catch (e) { $("#stat").textContent = e.message; }
+  thread.scrollTop = thread.scrollHeight;
+});
+
 async function refresh(){
   const asked = session, s = await api(here("/api/state"));
   if (session === null){ session = s.session; shown = -1; }
-  if (asked === null || asked === session) drawTurns(s);
+  if (asked === null || asked === session){ drawTurns(s); drawSessions(s.sessions); }
   drawQueue(s.queue); drawOverview(s.overview); drawPasses(s.names, s.passes);
   drawDecisions(s.reviews || []); drawGroups(s.groups || []);
   drawCommitments(s.commitments);
@@ -414,7 +500,7 @@ $("#composer").addEventListener("submit", async ev => {
   ev.preventDefault();
   const input = $("#input"), text = input.value.trim();
   if (!text || busy) return;
-  busy = true; $("#send").disabled = true;
+  setBusy(true);
   input.value = ""; input.style.height = "auto";
 
   turns.append(bubble({role:"user", text}));
@@ -432,7 +518,15 @@ $("#composer").addEventListener("submit", async ev => {
   }, 1000);
 
   try {
-    const r = await api("/api/chat", {session, message:text});
+    const r = await converse({session, message:text},
+      step => { doing = reading[step] || "looking it up"; },
+      sofar => {
+        clearInterval(tick);
+        const atEnd = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80;
+        pending.classList.remove("pending");
+        pending.querySelector(".body").textContent = sofar;
+        if (atEnd) thread.scrollTop = thread.scrollHeight;
+      });
     session = r.session;
     pending.replaceWith(bubble({role:"agent", text:r.text, steps:r.steps,
                                 sources:r.sources, turn:r.turn}));
@@ -444,7 +538,7 @@ $("#composer").addEventListener("submit", async ev => {
     pending.querySelector(".body").textContent = "That did not go through: " + e.message;
   } finally {
     clearInterval(tick);
-    busy = false; $("#send").disabled = false;
+    setBusy(false);
     // As stored, with anything that arrived meanwhile. A failure is only on this page,
     // so there it is left standing.
     shown = answered ? -1 : null;
@@ -527,7 +621,8 @@ $("#decisions").addEventListener("click", async ev => {
   } catch (e) { card.querySelector(".meta").textContent = e.message; }
 });
 
-$("#commitments").addEventListener("click", async ev => {
+for (const place of ["#commitments", "#turns"])
+$(place).addEventListener("click", async ev => {
   const btn = ev.target.closest("button[data-said]");
   if (!btn) return;
   const row = btn.closest("[data-id]");
@@ -578,6 +673,7 @@ function poll(){
 $("#fresh").addEventListener("click", async () => {
   const r = await api("/api/session", {});
   session = r.session; render([]); shown = 0;
+  refresh().catch(() => {});
   $("#input").focus();
 });
 

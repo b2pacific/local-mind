@@ -205,6 +205,15 @@ HOLD_JS = r"""
     ev.preventDefault();
     ev.stopImmediatePropagation();
   }, true);
+  // How many new tabs were asked for, because one can take a while to turn up.
+  let tabs = 0;
+  const open = window.open;
+  window.open = function () { tabs++; return open.apply(this, arguments); };
+  window.addEventListener('click', (ev) => {
+    const a = ev.target.closest && ev.target.closest('a[target="_blank"]');
+    if (a && !ev.defaultPrevented) tabs++;
+  });
+  Object.defineProperty(window, '__agentTabs', {value: () => tabs});
   Object.defineProperty(window, '__agentHold', {value: (on) => {
     const was = held;
     armed = on; held = false;
@@ -482,11 +491,23 @@ class Browser:
     def click(self, idx):
         el = self._handle(idx)
         el.scroll_into_view_if_needed()
+        open_now, asked = len(self._ctx.pages), self._tabs_asked()
         el.click()
         self.settle()
         if not self.page.is_closed():
             self.page.wait_for_timeout(200)     # a new tab is reported a moment later
+        if self._tabs_asked() > asked:
+            for _ in range(60):                 # or several, on a busy machine
+                if len(self._ctx.pages) > open_now or self.page.is_closed():
+                    break
+                self.page.wait_for_timeout(50)
         return "clicked [%s]" % idx
+
+    def _tabs_asked(self):
+        try:
+            return int(self.page.evaluate("() => window.__agentTabs()"))
+        except Exception:                                   # noqa: BLE001
+            return 0                # it navigated or closed, so it is not waiting on one
 
     def type(self, idx, text, submit=False):
         el = self._handle(idx)
