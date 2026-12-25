@@ -348,6 +348,16 @@ away, and nothing closes on its own, because a wrong guess would hide something 
 owe. Telling the chat works the same way: say *I've sent Nina the lease* and it finds the
 commitment and puts the **done** button under its answer. You can also close or drop any of them yourself, and undo it for a day.
 
+**Reminders.** Say *remind me tomorrow at 10 to call the plumber*, or *in 20 minutes*, *on
+Monday*, *on 3 Jan at 9:30*. The reply names the moment it stored; with no time it picks
+`remind_hour` the next day and says so. When one falls due your desktop shows a banner and
+the page lists it until you answer **done**, **in an hour** or **tomorrow**. An open
+commitment with a due date gets one banner on the morning of that day. Nothing goes over a
+network, but a banner can show on a locked screen: `"remind_notify": false` keeps them to
+the page. They only fire while the agent is running; one missed is shown when it is back.
+On a Mac the banners come from *Script Editor*, which has to be allowed under System
+Settings → Notifications.
+
 The chat reaches the later layers, which `ask` previously could not see at all:
 
 | tool | answers |
@@ -815,6 +825,7 @@ you leave out uses the default. Start from the template: `cp config.example.json
 | `attention_signal_min_messages` | `20` | messages a signal needs before its direction is fitted |
 | `attention_signal_smoothing` | `1.0` | Laplace term on that fit |
 | `fact_min_confidence` | `0.5` | below this, a fact is dropped |
+| `remind_notify` / `remind_commitments` / `remind_hour` | `true` / `true` / `9` | desktop banners, whether commitments get one when due, and the hour used when none is named |
 | `act_approval` | `commits` | `all` asks about every click; `commits` asks about the ones that cannot be undone; `none` asks about nothing on a page |
 | `act_confirm_task` | `true` | show a task written after reading your archive before any of it reaches a website |
 | `act_model` / `act_num_ctx` | `""` / `16384` | `""` means the same model as everything else. Still local: `llm.assert_local` applies |

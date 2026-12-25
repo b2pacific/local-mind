@@ -18,7 +18,7 @@ grounded answers any more grounded.
 import json
 import re
 
-from . import db, extract, llm, retrieve, tools
+from . import db, extract, llm, remind, retrieve, tools
 
 SYSTEM = ("You are one person's assistant. You hold the memory of their own email and "
           "messages, and you can also use a real web browser to look things up and do "
@@ -254,6 +254,13 @@ def _solve(cfg, conn, question, entity_id=None, since=None, until=None,
                                    int(cfg["chat_history_chars"]))
     cites = Citations()
     steps = []
+
+    # A reminder is set by code and confirmed by code, so what it says is what is stored.
+    asked = None if (entity_id or since or until) else remind.ask(cfg, conn, question)
+    if asked:
+        if on_step:
+            on_step("remind_me", {})
+        return asked[0], [("remind_me", {}, asked[0])], cites
 
     # Before anything is looked up: nothing in the archive can know what they did today.
     # Asked on its own because a small model choosing among a dozen tools never picks it.

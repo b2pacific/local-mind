@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse, urlsplit
 
-from . import act, daemon, db, extract, gate, identity, reason
+from . import act, daemon, db, extract, gate, identity, reason, remind
 from .config import Unavailable, die, log
 
 PAGE = Path(__file__).with_name("chat.html")
@@ -159,7 +159,7 @@ def turn(cfg, conn, session_id, message, on_event=None):
     add_turn(conn, session_id, "agent", result["text"], result["steps"],
              result["sources"])
 
-    searched = any(step.get("tool") not in (None, "mark_done")
+    searched = any(step.get("tool") not in (None, "mark_done", "remind_me")
                    for step in result["steps"])
     try:
         gate.record(conn, turn_id, vector, searched, len(result["sources"]),
@@ -533,6 +533,7 @@ def handler(cfg, passes, agent=None):
                         "reviews": reviews(conn),
                         "groups": groups(conn),
                         "commitments": commitments(conn),
+                        "reminders": remind.panel(conn),
                         "passes": passes.state(),
                         "act": act.state(conn),
                         "names": sorted(daemon.PASSES),
@@ -598,6 +599,11 @@ def handler(cfg, passes, agent=None):
                                       data.get("said")) is None:
                         return self._send({"error": "no such commitment"}, 400)
                     return self._send({"commitments": commitments(conn)})
+                if path == "/api/reminder":
+                    if remind.answer(cfg, conn, int(data.get("id") or 0),
+                                     data.get("said")) is None:
+                        return self._send({"error": "no such reminder"}, 400)
+                    return self._send({"reminders": remind.panel(conn)})
                 if path == "/api/needed":
                     total = gate.rule(conn, int(data.get("turn") or 0),
                                       bool(data.get("needed")))

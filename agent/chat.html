@@ -161,6 +161,7 @@
   <aside>
     <div id="acting"></div>
     <div id="decisions"></div>
+    <div id="reminders"></div>
     <h2>Needs you</h2>
     <p class="hint" id="qhint"></p>
     <div id="queue"></div>
@@ -219,7 +220,8 @@ function bubble(t){
     (finished.length ? `<div class="finish" data-ids="${finished.join(" ")}"></div>` : "") +
     // Only on an answer that searched: whether the search was worth making is the one
     // thing the agent cannot work out for itself, so it is worth one click.
-    (t.role === "agent" && t.turn && (t.steps || []).some(s => s.tool !== "mark_done")
+    (t.role === "agent" && t.turn && (t.steps || []).some(s =>
+      s.tool !== "mark_done" && s.tool !== "remind_me")
       ? `<div class="rate" data-turn="${t.turn}">
            <span>was the archive worth searching here?</span>
            <button data-needed="1">yes</button>
@@ -322,6 +324,32 @@ function drawDecisions(list){
       </div>
     </div>`).join("");
 }
+
+function drawReminders(list){
+  $("#reminders").innerHTML = !list || !list.length ? "" :
+    `<h2>Reminders</h2>` + list.map(r => `
+    <div class="owe${r.due ? " asks" : ""}" data-id="${r.id}">
+      <div class="meta">${r.due ? `<span class="late">now</span> · ` : ""}${esc(r.at)}</div>
+      <div class="what">${esc(r.text)}</div>
+      <div class="acts">${r.due
+        ? `<button data-remind="done">done</button>
+           <button data-remind="hour">in an hour</button>
+           <button data-remind="tomorrow">tomorrow</button>`
+        : `<button data-remind="cancel">cancel</button>`}</div>
+    </div>`).join("") + `<div style="height:10px"></div>`;
+}
+
+$("#reminders").addEventListener("click", async ev => {
+  const btn = ev.target.closest("button[data-remind]");
+  if (!btn) return;
+  const row = btn.closest("[data-id]");
+  row.querySelectorAll("button").forEach(b => b.disabled = true);
+  try {
+    const r = await api("/api/reminder",
+                        {id:Number(row.dataset.id), said:btn.dataset.remind});
+    drawReminders(r.reminders);
+  } catch (e) { refresh().catch(() => {}); }
+});
 
 let owed = [];
 
@@ -491,7 +519,7 @@ async function refresh(){
   if (asked === null || asked === session){ drawTurns(s); drawSessions(s.sessions); }
   drawQueue(s.queue); drawOverview(s.overview); drawPasses(s.names, s.passes);
   drawDecisions(s.reviews || []); drawGroups(s.groups || []);
-  drawCommitments(s.commitments);
+  drawCommitments(s.commitments); drawReminders(s.reminders);
   drawScheduler(s.scheduler); drawActing(s.act);
   return s;
 }

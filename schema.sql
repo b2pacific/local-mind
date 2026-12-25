@@ -139,6 +139,19 @@ ALTER TABLE commitments ADD COLUMN IF NOT EXISTS suggested_event_id BIGINT
 -- Messages up to here were already read for that, so each is paid for once.
 ALTER TABLE commitments ADD COLUMN IF NOT EXISTS checked_event_id BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE commitments ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
+-- Said once, on the day it fell due.
+ALTER TABLE commitments ADD COLUMN IF NOT EXISTS reminded_at TIMESTAMPTZ;
+
+-- What I asked to be reminded of. waiting -> due -> done, or cancelled.
+CREATE TABLE IF NOT EXISTS reminders (
+    id         BIGSERIAL PRIMARY KEY,
+    text       TEXT NOT NULL,
+    due_at     TIMESTAMPTZ NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'waiting',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS reminders_open_idx ON reminders (due_at)
+    WHERE status IN ('waiting', 'due');
 
 -- --------------------------------------------------------- 5. search index
 CREATE TABLE IF NOT EXISTS chunks (
