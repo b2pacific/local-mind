@@ -318,7 +318,7 @@ def run_cluster(cfg, conn):
           % (written, min_messages))
     if cutoff is None:
         print("  no cut-off has been fitted yet, so none can be read as mattering.\n"
-              "  run:  python -m agent attention build")
+              "  run the attention pass from the page")
     else:
         print("  %d clear the fitted cut-off of %.3f; %d have nothing measured yet"
               % (above or 0, cutoff, unweighed))
@@ -407,7 +407,7 @@ def run_map(cfg, conn, limit=None):
     cutoff = attention.learned_cutoff(conn)
     if cutoff is None:
         print("prefs map: no cut-off has been fitted, so there is nothing to spend "
-              "model time on yet. Run: python -m agent attention build")
+              "model time on yet. Run the attention pass first")
         return 0
     my_name = cfg.get("my_name") or "ME"
     max_entries = int(cfg["prefs_max_entries_per_cluster"])
@@ -781,7 +781,7 @@ def run_synthesize(cfg, conn):
     cutoff = attention.learned_cutoff(conn)
     if cutoff is None:
         print("prefs synthesize: no cut-off has been fitted, so there is no line to "
-              "draw. Run: python -m agent attention build")
+              "draw. Run the attention pass first")
         return None
     items, strong = _item_block(cfg, conn, cutoff)
     if not items:
@@ -864,7 +864,7 @@ def items(cfg, conn, kind=None):
               "ORDER BY facet, weight DESC NULLS LAST, messages DESC",
         (kind, kind))
     if not rows:
-        print("no preferences yet. Run: python -m agent prefs build")
+        print("no preferences yet. Run the prefs pass from the page")
         return
     cutoff = attention.learned_cutoff(conn)
     for f, weight, count, messages, topic in rows:
@@ -885,7 +885,7 @@ def clusters(cfg, conn, limit=40):
               "       mapped FROM preference_clusters WHERE key NOT LIKE 'stated:%%' "
               "ORDER BY weight DESC NULLS LAST, messages DESC LIMIT %s", (limit,))
     if not rows:
-        print("no clusters yet. Run: python -m agent prefs cluster")
+        print("no clusters yet. Run the prefs pass from the page")
         return
     cutoff = attention.learned_cutoff(conn)
     print("%-32s %6s %7s %6s %7s %-14s %s"

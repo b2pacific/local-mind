@@ -38,14 +38,11 @@ class Agent:
 
     def start_scheduler(self, only=None):
         def run():
-            conn = db.connect(self.cfg)
             try:
-                daemon.loop(self.cfg, conn, self.stop, only)
+                daemon.loop(self.cfg, None, self.stop, only)
             except Exception as e:                          # noqa: BLE001
                 # A scheduler that dies must say so and must not take the chat with it.
                 log(self.cfg, "scheduler crashed: %s" % e)
-            finally:
-                conn.close()
 
         self.scheduler = threading.Thread(target=run, name="scheduler", daemon=True)
         self.scheduler.start()
@@ -98,18 +95,22 @@ def start(cfg, host=None, port=None, expose=False, scheduler=True, open_browser=
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, shutdown)
 
-    if scheduler:
-        agent.start_scheduler(only)
-    else:
-        log(cfg, "scheduler off; nothing will update itself")
-
     url = "http://" + host + ":" + str(bound) + "/"
     conn = db.connect(cfg)
     try:
+        # Holding the port means no other agent is running these.
+        left = act.recover(conn)
+        if left:
+            log(cfg, "%d browser task(s) were cut off when the agent last stopped" % left)
         messages = db.scalar(conn, "SELECT count(*) FROM events") or 0
         session = chat.latest_session(conn) or chat.new_session(conn)
     finally:
         conn.close()
+
+    if scheduler:
+        agent.start_scheduler(only)
+    else:
+        log(cfg, "scheduler off; nothing will update itself")
     print("\nagent running")
     print("  chat       %s" % url)
     print("  scheduler  %s" % ("on" if scheduler else "off"))

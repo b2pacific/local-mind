@@ -21,10 +21,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from agent import attention, chat, db, gate, identity, ingest, llm  # noqa: E402
+from agent import act, attention, chat, cli, daemon, db, gate       # noqa: E402
+from agent import identity, index, ingest, llm                      # noqa: E402
 from agent import reason, tools                                    # noqa: E402
 from agent import runtime                                          # noqa: E402
-from agent.config import load                                       # noqa: E402
+from agent.config import Unavailable, load                                       # noqa: E402
 from agent.sources import gmail                                      # noqa: E402
 
 ME = "me@example.com"
@@ -91,6 +92,157 @@ def post(url, payload):
 def get(url):
     with urllib.request.urlopen(url, timeout=60) as r:
         return r.status, r.read(), dict(r.headers)
+
+
+def outages(cfg, conn, root):
+    """The model and the database both go away sometimes. Neither is the end."""
+    session = chat.new_session(conn)
+    down = dict(cfg, backend="ollama", base_url="http://127.0.0.1:9")
+    for name, call in (("chat", lambda: llm.chat(down, "s", "u")),
+                       ("embed", lambda: llm.embed(down, ["x"])),
+                       ("a tool call", lambda: llm._tool_call(down, "s", "u", []))):
+        try:
+            call()
+            check("%s says the model is down" % name, "answered", "raised")
+        except Unavailable as e:
+            check("%s says the model is down" % name, "Is it running?" in str(e), True)
+
+    real = reason.converse
+
+    def gone(*_a, **_k):
+        raise Unavailable("cannot reach the model server")
+
+    reason.converse = gone
+    try:
+        post(root + "/api/chat", {"session": session, "message": "anyone there?"})
+        check("the chat says so instead of hanging up", "answered", 503)
+    except urllib.error.HTTPError as e:
+        check("the chat says so instead of hanging up",
+              (e.code, "model server" in json.loads(e.read())["error"]), (503, True))
+    finally:
+        reason.converse = real
+    check("the question is kept", [r[1] for r in chat.history(conn, session)],
+          ["anyone there?"])
+
+    with conn.cursor() as cur:
+        cur.execute("UPDATE events SET status = 'indexed'")
+    check("indexing nothing does not need the model",
+          index.run(dict(down, index_sources=["gmail"]), conn), 0)
+
+    # A scheduler whose connection is cut opens another and does the pass again.
+    ran, stop = [], threading.Event()
+
+    def cut(_cfg, its):
+        ran.append(its.info.backend_pid)
+        if len(ran) == 1:
+            db.scalar(conn, "SELECT pg_terminate_backend(%s)", (ran[0],))
+            db.scalar(its, "SELECT 1")
+        stop.set()
+
+    kept = daemon.PASSES["gate"]
+    daemon.PASSES["gate"] = cut
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM sync_state WHERE key = 'schedule'")
+    loop = threading.Thread(target=daemon.loop, daemon=True, args=(
+        dict(cfg, schedule={"gate": 3600}, serve_tick_s=5), None, stop))
+    try:
+        loop.start()
+        loop.join(timeout=25)
+    finally:
+        stop.set()
+        daemon.PASSES["gate"] = kept
+    check("the scheduler outlives a dropped connection",
+          (loop.is_alive(), len(set(ran))), (False, 2))
+
+
+def leftovers(cfg, conn):
+    """A task the last run never finished."""
+    session = chat.new_session(conn)
+    task = act._new_task(conn, "web", "find a flight", session)
+    act._propose(conn, task, "May I?", {"action": "click"})
+    check("a task left running is closed at the next start", act.recover(conn), 1)
+    check("its question is withdrawn", act.pending(conn), [])
+    check("and the conversation is told",
+          chat.history(conn, session)[-1][1].startswith("Failed — find a flight"), True)
+    check("once", act.recover(conn), 0)
+
+
+def the_page(conn, root):
+    """What the page does with an answer that arrives after its turn is over."""
+    from playwright.sync_api import sync_playwright
+    session = chat.new_session(conn)
+    chat.add_turn(conn, session, "user", "look it up")
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            page = browser.new_page()
+            page.goto(root + "/")
+            page.wait_for_selector("text=look it up")
+            check("the gate's label is the configured one",
+                  "/%d)" % load()["gate_min_labels"] in page.inner_text("#stat")
+                  or "gate fitted" in page.inner_text("#stat"), True)
+            elsewhere = chat.new_session(conn)
+            chat.add_turn(conn, elsewhere, "user", "another window")
+            chat.add_turn(conn, session, "agent", "Done — it is on Tuesday")
+            chat.add_turn(conn, elsewhere, "agent", "another window too")
+            page.evaluate("refresh()")
+            page.wait_for_timeout(500)
+            text = page.inner_text("#turns")
+            check("a late answer appears, and only in its own conversation",
+                  ("on Tuesday" in text, "another window" in text), (True, False))
+            page.evaluate("poll()")
+            page.wait_for_function("polling === null", timeout=9000)
+            check("watching a pass ends when the pass does", True, True)
+            page.fill("#input", "what about the lease?")
+            page.click("#send")
+            page.wait_for_function("!busy", timeout=20000)
+            page.wait_for_timeout(600)
+            check("an exchange is shown once", page.inner_text("#turns").count(
+                "what about the lease?"), 1)
+            page.route("**/api/chat", lambda r: r.fulfill(
+                status=503, content_type="application/json",
+                body='{"error": "the model is down"}'))
+            page.fill("#input", "try this")
+            page.click("#send")
+            page.wait_for_function("!busy", timeout=20000)
+            page.evaluate("refresh()")
+            page.wait_for_timeout(500)
+            check("a failure says why and gives the message back",
+                  ("the model is down" in page.inner_text("#turns"),
+                   page.input_value("#input")), (True, "try this"))
+        finally:
+            browser.close()
+
+
+def starting_over(cfg, conn):
+    """reset --derived: everything learned goes, everything said stays."""
+    args = cli.build_parser().parse_args(["reset", "--derived", "--yes"])
+    vector = db.vec_literal([0.1] * int(cfg["embed_dim"]))
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM escalations")
+        cur.execute("INSERT INTO escalations (event_id, score, status) SELECT id, 1, "
+                    "CASE WHEN row_number() OVER (ORDER BY id) = 1 THEN 'right' "
+                    "ELSE 'open' END FROM events ORDER BY id LIMIT 3")
+        cur.execute("UPDATE chat_turns SET embedding = %s::vector "
+                    "WHERE needed IS NOT NULL", (vector,))
+    for key in ("gmail", "prefs_stated_watermark", "schedule", "persona"):
+        db.set_state(conn, key, {"event_id": 9})
+
+    def counts():
+        return [db.scalar(conn, "SELECT count(*) FROM " + t)
+                for t in ("events", "chat_turns", "event_signals", "entities")]
+
+    before = counts()
+    cli.cmd_reset(cfg, conn, args)
+    check("reset --derived keeps what was seen and said", counts(), before)
+    check("and the verdicts, but not the open queue",
+          db.all_rows(conn, "SELECT status FROM escalations"), [("right",)])
+    check("it forgets how far each layer had read", db.all_rows(
+        conn, "SELECT key FROM sync_state WHERE key <> 'chat_times_fixed'"),
+        [("gmail",)])
+    check("no ruling is usable until it is embedded again", gate.labelled(conn), [])
+    gate.run_fit(cfg, conn)
+    check("and the gate does that itself", len(gate.labelled(conn)), lambda n: n >= 1)
 
 
 def main():
@@ -470,6 +622,20 @@ def main():
         check("the chat alone leaves the scheduler off",
               runtime.Agent(cfg).scheduler_state(),
               {"running": False, "enabled": False})
+
+        # ------------------------------------------------- things that go wrong
+        long = chat.new_session(conn)
+        for i in range(6):
+            chat.add_turn(conn, long, "user", "turn %d" % i)
+        check("a long conversation remembers its end, in order",
+              [r[1] for r in chat.history(conn, long, limit=3)],
+              ["turn 3", "turn 4", "turn 5"])
+        while passes.state()["running"]:
+            time.sleep(0.1)
+        outages(cfg, conn, root)
+        leftovers(cfg, conn)
+        the_page(conn, root)
+        starting_over(cfg, conn)
 
         # ------------------------------------------ it never leaves this machine
         src = Path("agent/chat.py").read_text(encoding="utf-8")

@@ -204,6 +204,37 @@ def hostile_pages(cfg):
         snap = show(swap % "Pay 10")
         attempt(snap, snap.elements[0], approved=True)
         check("an unchanged one goes through", b.page.title(), "HIT")
+
+        print("\na link that opens a new tab is followed")
+        b._ctx.route("**://other.test/**", lambda r, q: r.fulfill(
+            status=200, content_type="text/html",
+            body="<title>other</title><button>Inside</button>"))
+        for how, body in (
+                ("a link", '<a target=_blank href="http://other.test/">Open</a>'),
+                ("a script", "<button type=button onclick=\"window.open('http://other.test/')\">"
+                             "Open</button>")):
+            snap = show(body)
+            b.click(find(snap, "Open")["idx"])
+            snap = b.snapshot()
+            check("opened by %s" % how, (snap.url, [e["name"] for e in snap.elements]),
+                  ("http://other.test/", ["Inside"]))
+            b.back()
+            check("and back returns to where it was",
+                  (b.snapshot().url, len(b._ctx.pages)), ("http://page.test/", 1))
+        snap = show('<a target=_blank href="%s">Open</a>' % local)
+        b.click(snap.elements[0]["idx"])
+        check("a new tab is behind the same fence",
+              ("MAILBOX" in b.snapshot().text, hits), (False, []))
+        b.back()
+        snap = show("<button type=button onclick=\"window.open('http://other.test/')\">Open"
+                    "</button>")
+        b.click(snap.elements[0]["idx"])
+        b.snapshot()
+        b.page.evaluate("setTimeout(() => window.close(), 0)")
+        b._under[-1].wait_for_timeout(300)
+        check("a tab that closes itself hands back", b.snapshot().url,
+              "http://page.test/")
+
         check("Escape is not a commit",
               act.needs_approval(commits, "press", None, submit="Escape")[0], False)
         check("Enter still is",

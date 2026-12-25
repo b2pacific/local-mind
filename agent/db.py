@@ -3,7 +3,7 @@ import ipaddress
 import os
 from pathlib import Path
 
-from .config import die
+from .config import Unavailable, die
 
 SCHEMA_PATH = Path("schema.sql")
 
@@ -85,7 +85,8 @@ def connect(cfg):
     try:
         conn = psycopg.connect(cfg["db_url"], autocommit=True)
     except Exception as e:                                  # noqa: BLE001
-        die("cannot reach Postgres at %s\n  %s\n  Is it up?  docker compose up -d"
+        raise Unavailable(
+            "cannot reach Postgres at %s\n  %s\n  Is it up?  docker compose up -d"
             % (cfg["db_url"], e))
     _use_timezone(conn, cfg.get("timezone"))
     return conn

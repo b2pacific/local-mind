@@ -22,7 +22,7 @@ the agent starts.
 import argparse
 
 from . import db, identity, index, ingest, persona, runtime, segment as segment_mod
-from .config import die, load, save
+from .config import Unavailable, die, load, save
 
 
 def cmd_db_init(cfg, conn, _a):
@@ -104,33 +104,51 @@ ALL_TABLES = [
     "facts", "commitments", "identity_review", "event_entities", "identifiers",
     "entities", "agent_actions", "act_tasks", "sync_state", "events",
 ]
-# What `--derived` keeps: the event log, who people are, and the manual work done on
-# them (merges, locked labels). Everything else is rebuildable from those.
-KEEP_ON_DERIVED = {"events", "entities", "identifiers", "event_entities",
-                   "identity_review", "sync_state"}
+# What `--derived` keeps: what was observed (the event log, and what I did with each
+# message, some of which Gmail reports only once), who people are, and everything I said
+# myself. The rest is rebuildable from those.
+KEEP_ON_DERIVED = {"events", "event_signals", "entities", "identifiers",
+                   "event_entities", "identity_review", "chat_sessions", "chat_turns",
+                   "act_tasks", "agent_actions", "sync_state"}
+# How far each source has been read is not derived. Every other key says how far a
+# layer got through events it is about to be given again.
+KEEP_STATE = ["gmail", "gmail_signals", "chat_times_fixed"]
+# Rows of a rebuilt table that are my own say-so, and stay.
+KEEP_ROWS = {"escalations": "status IN ('right', 'wrong')"}
 
 
 def cmd_reset(cfg, conn, a):
     tables = [t for t in ALL_TABLES if not (a.derived and t in KEEP_ON_DERIVED)]
+    some = {t: where for t, where in KEEP_ROWS.items() if a.derived}
     what = "derived memory" if a.derived else "every row this agent has stored"
     if not a.yes:
         print("this would permanently delete %s from %s:" % (what, cfg["db_url"]))
         for table in sorted(tables):
             print("  %-26s %s row(s)"
-                  % (table, db.scalar(conn, "SELECT count(*) FROM " + table)))
+                  % (table, db.scalar(conn, "SELECT count(*) FROM " + table
+                                      + (" WHERE NOT (%s)" % some[table]
+                                         if table in some else ""))))
         if a.derived:
-            print("\nkept: " + ", ".join(sorted(KEEP_ON_DERIVED)))
+            print("\nkept: " + ", ".join(sorted(KEEP_ON_DERIVED))
+                  + ", and the escalations you ruled on")
         print("\nnothing was deleted. Re-run with --yes to go ahead.")
         return
-    with conn.cursor() as cur:
-        cur.execute("TRUNCATE %s RESTART IDENTITY CASCADE" % ", ".join(tables))
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute("TRUNCATE %s RESTART IDENTITY CASCADE"
+                    % ", ".join(t for t in tables if t not in some))
+        for table, where in some.items():
+            cur.execute("DELETE FROM %s WHERE NOT (%s)" % (table, where))
         if a.derived:
-            # Put the event log back in the queue so the passes rebuild from it.
-            cur.execute("UPDATE events SET status = 'new', extract_done = FALSE, "
-                        "identity_done = identity_done")
+            # Put the event log back in the queue so the passes rebuild from it, and
+            # forget how far they had got, or they would skip what they already read.
+            cur.execute("UPDATE events SET status = 'new', extract_done = FALSE")
+            cur.execute("DELETE FROM sync_state WHERE NOT (key = ANY(%s))", (KEEP_STATE,))
+            # The old model's vectors mean nothing to a new one. gate.py redoes them.
+            cur.execute("UPDATE chat_turns SET embedding = NULL")
     print("deleted %s (%d table(s) emptied, id sequences reset)" % (what, len(tables)))
     if a.derived:
-        print("the event log and %d entity row(s) were kept."
+        print("the event log, your conversations and verdicts, and %d entity row(s) "
+              "were kept."
               % db.scalar(conn, "SELECT count(*) FROM entities"))
     print("the schema is intact, so no db-init is needed. "
           "Start again with: python -m agent start")
@@ -190,7 +208,8 @@ def build_parser():
 
     s = sub.add_parser("reset", help="delete stored data; the schema stays")
     s.add_argument("--derived", action="store_true",
-                   help="keep the event log, entities and your manual work")
+                   help="keep the event log, entities, conversations and "
+                        "your manual work")
     s.add_argument("--yes", action="store_true",
                    help="required; without it this only reports what would go")
     return p
@@ -209,9 +228,12 @@ def main(argv=None):
     handler = HANDLERS[args.cmd]
     if args.cmd == "gmail-auth":
         return handler(cfg, None, args)
-    conn = db.connect(cfg)
     try:
-        return handler(cfg, conn, args)
-    finally:
-        if not conn.closed:
-            conn.close()
+        conn = db.connect(cfg)
+        try:
+            return handler(cfg, conn, args)
+        finally:
+            if not conn.closed:
+                conn.close()
+    except Unavailable as e:
+        die(str(e))

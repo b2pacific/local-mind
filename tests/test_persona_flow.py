@@ -245,6 +245,20 @@ def main():
 
         # ---------------------------------------------------------------- build
         check("build is a no-op when nothing changed", persona.build(cfg, conn), None)
+        # Past the cap there are always segments nobody will read.
+        with conn.cursor() as cur:
+            for table in ("persona_observations", "persona_patterns", "persona_modules"):
+                cur.execute("DELETE FROM " + table)
+            cur.execute("DELETE FROM sync_state WHERE key = 'persona'")
+            cur.execute("UPDATE segments SET mapped = FALSE, audience = 'family'")
+            cur.execute("UPDATE entities SET audience = 'family' WHERE NOT is_me")
+        capped = dict(cfg, persona_per_audience=2)
+        check("it waits while there is still something to read",
+              persona.build(capped, conn, limit=1), None)
+        check("and is written once the cap is reached, whatever is left",
+              (sorted(persona.build(capped, conn, limit=1) or []), db.scalar(
+                  conn, "SELECT count(*) FROM segments WHERE NOT mapped")),
+              (["core", "family"], 1))
     finally:
         conn.close()
         admin = db.connect({**cfg, "db_url": base + "/postgres"})

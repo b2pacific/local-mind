@@ -36,7 +36,9 @@ def split_text(text, size, overlap):
 
 
 def run(cfg, conn, limit=None, reindex=False):
-    llm.check_embed_dim(cfg)
+    if reindex:
+        llm.check_embed_dim(cfg)        # before anything is thrown away
+    checked = reindex
     kinds = list(cfg["index_kinds"])
     sources = list(cfg["index_sources"])
     size, overlap = int(cfg["chunk_chars"]), int(cfg["chunk_overlap"])
@@ -60,6 +62,10 @@ def run(cfg, conn, limit=None, reindex=False):
             "  AND text <> '' ORDER BY id LIMIT %s", (sources, kinds, take))
         if not rows:
             break
+        if not checked:
+            # Only once there is work, so an idle sync does not need the model at all.
+            llm.check_embed_dim(cfg)
+            checked = True
 
         pending = []            # (event_id, ord, text, ts, source, kind)
         for event_id, ts, source, kind, text in rows:

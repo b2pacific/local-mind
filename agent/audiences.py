@@ -300,20 +300,26 @@ def run_cluster(cfg, conn):
     # so a name the model gave last week still belongs to the same people.
     stored = db.all_rows(conn, "SELECT id, key, name, centroid, features "
                                "FROM audience_clusters")
+    radius = float(cfg["audience_match_radius"])
+    pairs = sorted(
+        (_dist2(centroids[c], [centroid.get(f, 0.0) for f in names]), c, cid, key, name)
+        for cid, key, name, centroid, feats in stored if list(feats or []) == names
+        for c in range(k))
+    # Nearest pair first, so no group takes the name of one that fits it better.
     taken, mapping = set(), {}
+    for d, c, cid, key, name in pairs:
+        if d <= radius and c not in mapping and cid not in taken:
+            taken.add(cid)
+            mapping[c] = (key, name)
+    # A new group needs a key nobody has. Numbered by position, it could land on a
+    # surviving group's key and the two would become one.
+    used, fresh = {key for _i, key, _n, _c, _f in stored}, 1
     for c in range(k):
-        best = None
-        for cid, key, name, centroid, feats in stored:
-            if cid in taken or list(feats or []) != names:
-                continue
-            d = _dist2(centroids[c], [centroid.get(f, 0.0) for f in names])
-            if best is None or d < best[0]:
-                best = (d, cid, key, name)
-        if best and best[0] <= float(cfg["audience_match_radius"]):
-            taken.add(best[1])
-            mapping[c] = (best[2], best[3])
-        else:
-            mapping[c] = (None, None)
+        if c not in mapping:
+            while "group_%d" % fresh in used:
+                fresh += 1
+            used.add("group_%d" % fresh)
+            mapping[c] = ("group_%d" % fresh, None)
 
     with conn.cursor() as cur:
         cur.execute("UPDATE entity_style SET cluster_id = NULL")
@@ -321,7 +327,6 @@ def run_cluster(cfg, conn):
                     (sorted(taken) or [-1],))
         for c in range(k):
             key, name = mapping[c]
-            key = key or "group_%d" % (c + 1)
             centroid = {f: v for f, v in zip(names, centroids[c])}
             members = [i for i, a in zip(ids, assign) if a == c]
             cur.execute(
@@ -378,11 +383,15 @@ def _exchanges(conn, cluster_id, limit, chars):
 
 
 def run_name(cfg, conn):
-    """Ask the model to name groups it did not form."""
+    """Ask the model to name groups it did not form.
+
+    Only the ones without a name. Asked again every day it would word the same group
+    differently, and each wording is a new audience to everything downstream.
+    """
     rows = db.all_rows(conn, "SELECT id, key, members FROM audience_clusters "
-                             "ORDER BY key")
+                             "WHERE name IS NULL ORDER BY key")
     if not rows:
-        print("audience name: no groups yet; run cluster first")
+        print("audience name: every group already has one")
         return 0
     my_name = cfg.get("my_name") or "ME"
     blocks = []
@@ -408,7 +417,8 @@ def run_name(cfg, conn):
 
     data = llm.json_object(cfg, prompt, NAME_SCHEMA, tag="audience_names",
                            system=SYSTEM_JSON, mock=mock)
-    named, used = 0, set()
+    named, used = 0, {name for (name,) in db.all_rows(
+        conn, "SELECT name FROM audience_clusters WHERE name IS NOT NULL")}
     if data:
         for item in (data.get("names") or []):
             if not isinstance(item, dict):
@@ -420,9 +430,11 @@ def run_name(cfg, conn):
             if not 0 <= index < len(rows):
                 continue
             cluster_id, key, _m = rows[index]
-            name = slug(item.get("name"), key)
-            if name in used:
-                name = "%s_%d" % (name, index + 1)
+            wanted = name = slug(item.get("name"), key)
+            n = 1
+            while name in used:
+                n += 1
+                name = "%s_%d" % (wanted, n)
             used.add(name)
             with conn.cursor() as cur:
                 cur.execute("UPDATE audience_clusters SET name = %s, updated_at = now() "
@@ -488,7 +500,7 @@ def show(cfg, conn):
         conn, "SELECT id, key, name, members, silhouette FROM audience_clusters "
               "ORDER BY members DESC")
     if not rows:
-        print("no groups yet. Run: python -m agent audiences build")
+        print("no groups yet. Run the audiences pass from the page")
         return
     for cluster_id, key, name, members, silhouette in rows:
         print("\n%s  (%s, %d member(s), silhouette %.3f)"

@@ -12,6 +12,7 @@ Backends: `ollama` (default), `openai` for any OpenAI-compatible local server
 (mlx_lm.server, LM Studio, llama.cpp), and `mock`, which needs no server at all.
 """
 import hashlib
+import http.client
 import ipaddress
 import json
 import re
@@ -24,7 +25,7 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .config import die
+from .config import Unavailable, die
 
 # Cleared if the model server turns out not to support constrained decoding.
 # Homebrew's Ollama build runs models through MLX, which has no grammar support.
@@ -76,6 +77,12 @@ def assert_local(base_url):
 
 def strip_think(text):
     return THINK_RE.sub("", text or "").strip()
+
+
+def _gone(base, why):
+    """No answer, or one that stopped half-way: a server restarting looks like both."""
+    return Unavailable("cannot reach the model server at %s: %s. Is it running?"
+                       % (base, str(why) or why.__class__.__name__))
 
 
 def _quiet():
@@ -151,7 +158,7 @@ def _ollama_stream(cfg, body):
                     continue
                 ch = json.loads(line)
                 if ch.get("error"):
-                    die("Ollama error: %s" % ch["error"])
+                    raise Unavailable("Ollama error: %s" % ch["error"])
                 msg = ch.get("message") or {}
                 if msg.get("thinking"):
                     st["thinking"] += 1
@@ -216,12 +223,14 @@ def chat(cfg, system, user, schema=None, num_ctx=None, temperature=None, mock=No
                   "the prompt for JSON instead (replies are still validated)")
             return chat(cfg, system, user, schema=schema, num_ctx=num_ctx,
                         temperature=temperature, mock=mock)
-        die("model server returned %s: %s" % (e.code, detail))
+        raise Unavailable("model server returned %s: %s" % (e.code, detail))
     except urllib.error.URLError as e:
         if isinstance(e.reason, (TimeoutError, socket.timeout)):
             print("      request timed out after %ss" % cfg["request_timeout_s"])
             return ""
-        die("cannot reach model server at %s: %s. Is it running?" % (base, e.reason))
+        raise _gone(base, e.reason)
+    except (OSError, http.client.HTTPException) as e:
+        raise _gone(base, e)
 
 
 def _tool_fail(why):
@@ -327,12 +336,14 @@ def _tool_call(cfg, system, user, tools, num_ctx=None, temperature=None):
             # template: not an error worth dying over, because the prompt-only path
             # still works.
             return _tool_fail("HTTP %s: %s" % (e.code, detail))
-        die("model server returned %s: %s" % (e.code, detail))
+        raise Unavailable("model server returned %s: %s" % (e.code, detail))
     except urllib.error.URLError as e:
         if isinstance(e.reason, (TimeoutError, socket.timeout)):
             print("      request timed out after %ss" % cfg["request_timeout_s"])
             return None
-        die("cannot reach model server at %s: %s. Is it running?" % (base, e.reason))
+        raise _gone(base, e.reason)
+    except (OSError, http.client.HTTPException) as e:
+        raise _gone(base, e)
 
     calls = message.get("tool_calls") or []
     if not calls:
@@ -433,10 +444,13 @@ def embed(cfg, texts):
         return [_post(base + "/api/embeddings", {"model": model, "prompt": t},
                       timeout)["embedding"] for t in texts]
     except urllib.error.HTTPError as e:
-        die("embedding call failed: HTTP %s: %s\n  Is %r pulled?  ollama pull %s"
+        raise Unavailable(
+            "embedding call failed: HTTP %s: %s\n  Is %r pulled?  ollama pull %s"
             % (e.code, e.read().decode("utf-8", "replace")[:300], model, model))
     except urllib.error.URLError as e:
-        die("cannot reach model server at %s: %s. Is it running?" % (base, e.reason))
+        raise _gone(base, e.reason)
+    except (OSError, http.client.HTTPException) as e:
+        raise _gone(base, e)
 
 
 def check_embed_dim(cfg):

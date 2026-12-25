@@ -268,6 +268,8 @@ def main():
         # a non-zero interval. Derived from the schedule, not restated here.
         enabled = [t for t in daemon.ORDER if int(cfg["schedule"].get(t, 0)) > 0]
         check("brief is disabled by default", "brief" in enabled, False)
+        check("prefs runs after the fit it reads",
+              daemon.ORDER.index("attention") < daemon.ORDER.index("prefs"), True)
         check("every enabled pass is due on a fresh database",
               daemon.due(cfg, conn), enabled)
         check("a failed pass is recorded, not raised",

@@ -476,18 +476,19 @@ def run_synthesize(cfg, conn):
 def build(cfg, conn, limit=None):
     """Segment, map what is due, and re-synthesize once mapping has caught up."""
     segment.run(cfg, conn)
-    run_map(cfg, conn, limit)
+    mapped = run_map(cfg, conn, limit)
 
-    backlog = db.scalar(conn, "SELECT count(*) FROM segments WHERE NOT mapped "
-                              "AND NOT (audience = ANY(%s))",
-                        (list(segment.NOT_FOR_PERSONA),)) or 0
+    # What is still due, not what is unmapped: past `persona_per_audience` a segment
+    # is never read, and waiting for those meant the persona was never written. A pass
+    # that got nowhere does not hold it up either.
+    backlog = len(sample(cfg, conn, int(cfg["persona_map_limit"]))) if mapped else 0
     observations = db.scalar(conn, "SELECT count(*) FROM persona_observations") or 0
     state = db.get_state(conn, STATE_KEY, {}) or {}
     if not observations:
         print("persona: nothing observed yet")
         return None
     if backlog:
-        print("persona: %d segment(s) still to map; not rewriting the persona yet"
+        print("persona: at least %d segment(s) still to map; not rewriting the persona yet"
               % backlog)
         return None
     if observations == state.get("observations"):
